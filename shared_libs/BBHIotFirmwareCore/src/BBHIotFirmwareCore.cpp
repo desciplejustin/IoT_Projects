@@ -672,15 +672,51 @@ bool BbhIotFirmwareCore::runOnboardingPortal(bool forcePortal) {
   char intervalBuffer[8];
   snprintf(intervalBuffer, sizeof(intervalBuffer), "%u", readingIntervalMinutes_);
 
+  // TX power is exposed here (not just on the local diagnostics page) because the
+  // diagnostics page is only reachable once the device is already on the LAN — so
+  // the one setting that can rescue a marginal join used to be unreachable until
+  // after the join had succeeded. Rendered as a number spinner via the custom-attr
+  // constructor; the range matches the load-time clamp in loadRuntimeConfig().
+  char txPowerBuffer[8];
+  snprintf(txPowerBuffer, sizeof(txPowerBuffer), "%u", wifiTxPower_);
+
   WiFiManagerParameter brokerHostParam("bs_host", "MQTT broker IP", bootstrapBrokerHost_, sizeof(bootstrapBrokerHost_) - 1);
   WiFiManagerParameter bootstrapPassParam("bs_pass", "MQTT password (blank = keep default)", "", sizeof(bootstrapPassword_) - 1);
   WiFiManagerParameter readingIntervalParam("bs_interval", "Reading interval (minutes)", intervalBuffer, sizeof(intervalBuffer) - 1);
   WiFiManagerParameter locationHintParam("loc_hint", "Location (optional)", locationHint_, sizeof(locationHint_) - 1);
+  WiFiManagerParameter txPowerParam("wifi_tx", "WiFi transmit power (5-20 dBm, 20 = max range)", txPowerBuffer,
+                                    sizeof(txPowerBuffer) - 1, "type='number' min='5' max='20'");
 
   wm.addParameter(&brokerHostParam);
   wm.addParameter(&bootstrapPassParam);
   wm.addParameter(&readingIntervalParam);
   wm.addParameter(&locationHintParam);
+  wm.addParameter(&txPowerParam);
+
+  // Restore the full station TX profile BEFORE WiFiManager attempts the join.
+  // Without this the AP-low drop above (~8.5 dBm) leaks into the STA connect:
+  // WiFiManager fires this callback from handleWifiSave(), then connects from the
+  // portal loop, while applyWifiPerformanceProfile() further down only runs after
+  // a SUCCESSFUL connect. Joining at 8.5 dBm instead of 20 dBm gives up ~11.5 dB
+  // of uplink budget — enough to fail association / the WPA2 4-way handshake on a
+  // router that scans perfectly well, because scanning is receive-only and is not
+  // affected by TX power. That is the classic "I can see my router in the list but
+  // it just won't connect" report. Fires regardless of BBH_WIFI_HIGH_PERFORMANCE
+  // so the station profile is always deliberate rather than inherited.
+  wm.setPreSaveConfigCallback([this]() {
+    applyWifiPerformanceProfile();
+  });
+
+  // Fires after the submitted params are parsed but still before the join, so a TX
+  // power chosen in the portal takes effect on the very first connect attempt
+  // rather than only after a successful onboarding.
+  wm.setSaveParamsCallback([this, &txPowerParam]() {
+    unsigned long dbm = strtoul(txPowerParam.getValue(), nullptr, 10);
+    if (dbm >= 5 && dbm <= 20) {
+      wifiTxPower_ = static_cast<uint8_t>(dbm);
+    }
+    applyWifiPerformanceProfile();
+  });
 
   bool configured =
       forcePortal ? wm.startConfigPortal(buildSetupApName().c_str(), config_.ui.setupApPassword)
@@ -691,6 +727,15 @@ bool BbhIotFirmwareCore::runOnboardingPortal(bool forcePortal) {
     setRedLed(true);
     logEvent(String("Onboarding AP timed out or failed: ") + wifiStatusReason(WiFi.status()));
     return false;
+  }
+
+  // Re-read TX power on the success path as well. The save-params callback only
+  // fires when the portal actually posted the form; autoConnect() can join with
+  // stored credentials without ever showing it, and this keeps the field that gets
+  // persisted below in sync either way.
+  unsigned long txDbm = strtoul(txPowerParam.getValue(), nullptr, 10);
+  if (txDbm >= 5 && txDbm <= 20) {
+    wifiTxPower_ = static_cast<uint8_t>(txDbm);
   }
 
   applyWifiPerformanceProfile();

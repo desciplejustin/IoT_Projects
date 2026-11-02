@@ -187,7 +187,11 @@ const BbhFirmwareCoreConfig kFirmwareConfig = {
     {
         30000UL,
         60000UL,
-        20000UL,
+        // Raised 20s -> 45s: association now succeeds but the DHCP lease never
+        // lands inside 20s, and the old window expired mid-DISCOVER-retry (the
+        // ESP DHCP client backs off 4s/8s/16s, so one lost DISCOVER blew the
+        // budget). Gives the lease room to arrive before the core gives up.
+        45000UL,
         5000UL,
         30000UL,
         5000UL,
@@ -198,7 +202,35 @@ const BbhFirmwareCoreConfig kFirmwareConfig = {
 TempSensorAdapter sensorAdapter;
 BbhIotFirmwareCore firmwareCore(kFirmwareConfig, sensorAdapter);
 
+// TEMPORARY WiFi DIAGNOSTIC -- remove once the join problem is resolved.
+// The core logs Arduino's coarse WiFi.status(), which cannot distinguish "wrong
+// PSK" from "AP never answered". The ESP32 event carries the real IEEE reason
+// code, so print it verbatim. Scoped to this project (not the shared core)
+// because WiFi.onEvent() has a different signature on ESP8266 and the core is
+// now multi-chip. Key codes: 15 = 4WAY_HANDSHAKE_TIMEOUT (wrong password),
+// 201 = NO_AP_FOUND (wrong SSID / 5GHz-only / out of range), 2 = AUTH_EXPIRE,
+// 3 = ASSOC_EXPIRE, 4 = ASSOC_TOOMANY (AP client limit), 5 = NOT_AUTHED.
+void logWifiDiagnosticEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      Serial.print("[wifi-diag] DISCONNECTED reason=");
+      Serial.print(info.wifi_sta_disconnected.reason);
+      Serial.print(" ssid=");
+      Serial.println(String(reinterpret_cast<const char*>(info.wifi_sta_disconnected.ssid)));
+      break;
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      Serial.println("[wifi-diag] CONNECTED (association ok, awaiting IP)");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.println("[wifi-diag] GOT_IP");
+      break;
+    default:
+      break;
+  }
+}
+
 void setup() {
+  WiFi.onEvent(logWifiDiagnosticEvent);
   firmwareCore.setup();
 }
 

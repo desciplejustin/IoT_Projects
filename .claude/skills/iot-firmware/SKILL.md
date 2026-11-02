@@ -182,8 +182,8 @@ or **Project1-ColdRoom-TempMonitor** (the documented reference).
      include the core, but `lib_extra_dirs` still makes PlatformIO compile it — and
      since the scan env omits the core's deps (ArduinoJson/MQTT/WiFiManager) the
      build dies with `fatal error: ArduinoJson.h: No such file`. `lib_ignore` skips
-     the unused core. (Older scan envs without this line, e.g. Project4 `c3_scan`,
-     are latently broken for the same reason.) **Actuator devices** use the same
+     the unused core. (Every current scan env has this line — Project4 `c3_scan`
+     included; verified 2026-07-27.) **Actuator devices** use the same
      pattern for an **output** self-test instead: `[env:{name}_selftest]` with
      `-D SELFTEST_ONLY=1` + `lib_ignore = BBHIotFirmwareCore`, cycling each relay /
      buzzer / LED to verify wiring + polarity before onboarding (see
@@ -231,6 +231,28 @@ CONTRACT.md → *Bootstrap / claim flow*; the device-side sequence:
    mode**, and reconnects with the approved credentials.
 6. Thereafter it boots straight into runtime mode until factory reset or an
    operator-triggered re-bootstrap.
+
+**Never let the AP-low TX power leak into the STA join ("I can see my router but
+it won't connect").** Under `BBH_WIFI_HIGH_PERFORMANCE`, `runOnboardingPortal()`
+drops TX power to ~8.5 dBm in `setAPCallback` (full power browns out the SoftAP on
+USB). WiFiManager then attempts the real join *while the portal is still up*, so
+that low power applies to the association + WPA2 4-way handshake unless something
+restores it first — and `applyWifiPerformanceProfile()` at the end of the function
+only runs **after** a successful connect. Symptom is diagnostic: the SSID **scans
+and lists fine** (scanning is receive-only, unaffected by TX power) but the join
+fails, while the *stored-credential* path (`connectWifi()`) works because it applies
+the full profile before `WiFi.begin()`. Fixed 2026-07-27 by restoring the station
+profile in `setPreSaveConfigCallback` (fires in `handleWifiSave()`, before the
+portal loop connects). If you add another AP-side power/sleep tweak, restore it on
+that same hook.
+
+**TX power is adjustable in the captive portal, not just the diagnostics page.**
+The local `/setup` slider is only reachable once the device is already on the LAN
+(`ensureLocalServer()` runs after `WL_CONNECTED`), so it could never help a device
+that can't join. The portal now carries a `wifi_tx` number field (5–20 dBm), applied
+in `setSaveParamsCallback` — after params parse, still before the join — so the
+chosen value affects the first connect attempt and then persists via
+`persistBootstrapConfig()`.
 
 The approved config the firmware consumes: `device{key,name,type,location_code,
 expected_interval_minutes,offline_after_minutes}`, `mqtt{username,password,
