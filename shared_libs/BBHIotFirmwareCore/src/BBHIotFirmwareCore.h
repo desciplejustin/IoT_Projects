@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <time.h>
 #include <ArduinoJson.h>
 #include <MQTT.h>
 
@@ -30,6 +31,10 @@ class BbhSensorAdapter {
   virtual void begin() = 0;
   virtual void describeSensors(BbhSensorDefinition* definitions, size_t maxCount, size_t& outCount) = 0;
   virtual void readTelemetry(BbhTelemetryReading* readings, size_t maxCount, size_t& outCount) = 0;
+  // Deep-sleep builds only: true once the adapter holds a fresh sample from this
+  // wake. The core waits (bounded) for it before posting and sleeping. Adapters
+  // that read synchronously in readTelemetry() can leave the default.
+  virtual bool readingReady() { return true; }
 };
 
 // Declaration of one controllable output, sent in the bootstrap claim's
@@ -188,7 +193,12 @@ class BbhIotFirmwareCore {
   void resetFinalConfigInMemory();
   void clearFinalConfig();
   bool hasFinalConfig() const;
-  bool connectWifi();
+  // allowPortal=false (a deep-sleep timer wake): short timeout, no diagnostic
+  // scan, no setup AP on failure — the caller buffers the reading and sleeps.
+  bool connectWifi(bool allowPortal = true);
+  void publishOrBufferTelemetry();
+  void sleepCycleTick();
+  void enterDeepSleep();
   void applyWifiPerformanceProfile();
   bool runOnboardingPortal(bool forcePortal);
   bool connectBootstrapMqtt();
@@ -199,6 +209,9 @@ class BbhIotFirmwareCore {
   void handleRuntimeConfigMessage(const String& payload);
   void handleActuatorCommand(const String& payload);
   void publishActuatorState(bool retain);
+  static bool parseIsoUtc(const char* iso, time_t& out);
+  // A `play` command older than this (by its `ts`) is dropped, not sounded late.
+  static constexpr long kMaxPlayAgeSeconds = 60;
   void publishConfigAck(const String& rotationId);
   void publishRuntimeStatus(const char* state);
   bool buildTelemetryRecord(String& outJson);
@@ -276,6 +289,13 @@ class BbhIotFirmwareCore {
   String lastPublishSummary_;
   String lastBootstrapStatus_;
   String lastClaimId_;
+  // claim_id + password of an approved config the broker refused. The
+  // broker keeps the last approval for this board RETAINED, so after a device is
+  // deleted (or this board reused) that stale approval arrives again on every
+  // bootstrap connect. Skipping it lets the board publish a fresh claim instead of
+  // looping on credentials that will never work. RAM only: a reboot relearns it.
+  String refusedClaimId_;
+  String refusedPassword_;  // ...and the password it carried (a rotation re-sends the same claim_id)
   String approvedAt_;
   String eventLog_[kLogCapacity];
   size_t eventLogHead_;
@@ -318,4 +338,9 @@ class BbhIotFirmwareCore {
   bool ntpConfigured_;
   uint16_t tbHead_;
   uint16_t tbCount_;
+  // Deep sleep (BBH_DEEP_SLEEP=1, sensor-only, ESP32 family). See sleepCycleTick().
+  bool sleepMode_;
+  bool timerWake_;
+  unsigned long sleepCycleStartMs_;  // 0 = cycle not started yet
+  unsigned long sleepLinkUpAtMs_;    // 0 = runtime MQTT not seen connected yet
 };

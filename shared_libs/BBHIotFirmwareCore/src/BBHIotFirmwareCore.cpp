@@ -11,9 +11,38 @@
 #define BBH_WIFI_HIGH_PERFORMANCE 0
 #endif
 
+// Opt-in deep sleep for battery nodes (-D BBH_DEEP_SLEEP=1). Once onboarded
+// (RUNTIME mode), each timer wake samples, connects, posts ONE reading (or buffers
+// it if the network is down), drains the backlog, and sleeps for the stored
+// reading interval. A cold boot (power-on / RESET button) first stays awake for a
+// maintenance window so the local status page and the factory-reset hold work.
+// Ignored on ESP8266 and on devices with actuators. Unclaimed devices never sleep.
+#ifndef BBH_DEEP_SLEEP
+#define BBH_DEEP_SLEEP 0
+#endif
+#ifndef BBH_SLEEP_WIFI_TIMEOUT_MS
+#define BBH_SLEEP_WIFI_TIMEOUT_MS 10000UL  // WiFi join budget on a timer wake
+#endif
+#ifndef BBH_SLEEP_AWAKE_BUDGET_MS
+#define BBH_SLEEP_AWAKE_BUDGET_MS 25000UL  // hard cap on one cycle before sleeping anyway
+#endif
+#ifndef BBH_SLEEP_MAINTENANCE_MS
+#define BBH_SLEEP_MAINTENANCE_MS 180000UL  // cold boot: awake this long before the first sleep
+#endif
+#ifndef BBH_SLEEP_DRAIN_MAX
+#define BBH_SLEEP_DRAIN_MAX 48  // buffered records flushed per wake (12 h at 15 min)
+#endif
+
 namespace {
 constexpr const char* kTelemetryBufferPath = "/tbuf.bin";
 constexpr time_t kMinValidEpoch = 1700000000;  // ~2023-11, sanity floor for NTP sync
+constexpr unsigned long kSleepSensorWaitMs = 5000;  // give up on a sample after this
+constexpr unsigned long kSleepConfigListenMs = 300;  // after connect: let a retained /config arrive
+constexpr uint32_t kMinSleepSeconds = 10;
+
+// Survives deep sleep (RTC memory). Each wake is a fresh boot, so a RAM counter
+// would never reach kMaxRuntimeAuthFailures and a revoked node would retry forever.
+BBH_RTC_DATA uint8_t rtcRuntimeAuthFailures = 0;
 }  // namespace
 
 BbhIotFirmwareCore* BbhIotFirmwareCore::activeInstance = nullptr;
@@ -148,7 +177,11 @@ BbhIotFirmwareCore::BbhIotFirmwareCore(
       timeValid_(false),
       ntpConfigured_(false),
       tbHead_(0),
-      tbCount_(0) {
+      tbCount_(0),
+      sleepMode_(false),
+      timerWake_(false),
+      sleepCycleStartMs_(0),
+      sleepLinkUpAtMs_(0) {
   bootstrapBrokerHost_[0] = '\0';
   bootstrapUsername_[0] = '\0';
   bootstrapPassword_[0] = '\0';
@@ -190,13 +223,36 @@ void BbhIotFirmwareCore::setup() {
   initTelemetryBuffer();
   deviceMode_ = hasFinalConfig() ? DEVICE_MODE_RUNTIME : DEVICE_MODE_BOOTSTRAP;
 
+  if (BBH_DEEP_SLEEP) {
+    if (!bbhPlatformDeepSleepSupported()) {
+      logEvent("Deep sleep requested but not supported on this chip; running always-on.");
+    } else if (actuatorAdapter_ != nullptr) {
+      logEvent("Deep sleep requested but this device has actuators; running always-on.");
+    } else {
+      sleepMode_ = true;
+      timerWake_ = bbhPlatformWokeFromTimer();
+      if (timerWake_) {
+        runtimeAuthFailures_ = rtcRuntimeAuthFailures;
+      } else {
+        rtcRuntimeAuthFailures = 0;
+      }
+      logEvent(timerWake_ ? String("Deep sleep: timer wake.")
+                          : String("Deep sleep: cold boot, awake ") + (BBH_SLEEP_MAINTENANCE_MS / 1000UL) +
+                                " s before the first sleep. Reading interval " + readingIntervalMinutes_ +
+                                " min.");
+    }
+  }
+
   sensorAdapter_.begin();
   if (actuatorAdapter_ != nullptr) {
     actuatorAdapter_->begin();  // drives all outputs to their OFF/safe state
   }
   captureLatestReadings();
 
-  if (!connectWifi()) {
+  // A timer wake must never open the 3-minute setup AP: during a WiFi outage it
+  // would do so every cycle and flatten the battery. Only a cold boot may.
+  bool allowPortal = !(timerWake_ && deviceMode_ == DEVICE_MODE_RUNTIME);
+  if (!connectWifi(allowPortal)) {
     logEvent("WiFi not ready. MQTT will retry in loop.");
   }
 
@@ -212,6 +268,16 @@ void BbhIotFirmwareCore::setup() {
 
 void BbhIotFirmwareCore::loop() {
   handleFactoryResetButton();
+
+  // Deep-sleep cycle: a timer wake goes straight to it; a cold boot runs the
+  // normal always-on loop for the maintenance window first. Holding the reset
+  // button pauses the cycle so the 5 s factory-reset hold can complete.
+  if (sleepMode_ && deviceMode_ == DEVICE_MODE_RUNTIME && !resetPressActive_ &&
+      (timerWake_ || millis() >= BBH_SLEEP_MAINTENANCE_MS)) {
+    sleepCycleTick();
+    return;
+  }
+
   if (actuatorAdapter_ != nullptr) {
     // Render time-based output patterns (e.g. buzzer pulse cadence) every loop,
     // independent of MQTT — a commanded-on buzzer keeps pulsing across a reconnect.
@@ -258,6 +324,19 @@ void BbhIotFirmwareCore::loop() {
 
   const unsigned long readingIntervalMs = static_cast<unsigned long>(readingIntervalMinutes_) * 60000UL;
   if (millis() - lastTelemetryAt_ >= readingIntervalMs) {
+    publishOrBufferTelemetry();
+    lastTelemetryAt_ = millis();
+  }
+
+  if (mqtt_.connected()) {
+    drainTelemetryBuffer(5);
+  }
+}
+
+// One telemetry record: sent live when online with an empty backlog, otherwise
+// appended to the LittleFS buffer so records always reach the broker in order.
+void BbhIotFirmwareCore::publishOrBufferTelemetry() {
+  {
     String record;
     if (buildTelemetryRecord(record)) {
       // Send live only when online AND the backlog is already empty, so buffered
@@ -293,12 +372,81 @@ void BbhIotFirmwareCore::loop() {
         logEvent("Telemetry dropped (buffer unavailable) : " + summary);
       }
     }
-    lastTelemetryAt_ = millis();
+  }
+}
+
+// Deep-sleep cycle, called from loop() (non-blocking, so the sketch's own
+// sampler keeps running between calls). Finishes in enterDeepSleep() once the
+// adapter has a sample AND the link has settled — connected for long enough to
+// receive a retained /config — or once WiFi is down / the awake budget is spent.
+void BbhIotFirmwareCore::sleepCycleTick() {
+  if (sleepCycleStartMs_ == 0) {
+    sleepCycleStartMs_ = max(1UL, millis());
+  }
+  const unsigned long now = millis();
+  const unsigned long inCycle = now - sleepCycleStartMs_;
+  // A timer wake counts from boot (WiFi join is part of it); a cold boot's
+  // maintenance window does not count against the budget.
+  const unsigned long awake = timerWake_ ? now : inCycle;
+
+  // A pending reconnect (bootstrap -> runtime handover right after approval, or a
+  // credential rotation) means the current session is the WRONG one: drop it and
+  // re-measure link-up, so nothing is posted over the bootstrap connection.
+  if (mqttReconnectRequested_) {
+    performPendingMqttReconnect();
+    sleepLinkUpAtMs_ = 0;
+  }
+  if (rebootRequested_) {
+    delay(100);
+    ESP.restart();
   }
 
-  if (mqtt_.connected()) {
-    drainTelemetryBuffer(5);
+  bool wifiUp = WiFi.status() == WL_CONNECTED;
+  if (wifiUp) {
+    syncTimeIfNeeded();  // non-blocking; the RTC already holds time after the first sync
+    connectRuntimeMqtt();
   }
+  mqtt_.loop();
+  if (deviceMode_ != DEVICE_MODE_RUNTIME) {
+    return;  // auth was revoked: back in bootstrap, stay awake to re-claim
+  }
+  if (mqtt_.connected() && sleepLinkUpAtMs_ == 0) {
+    sleepLinkUpAtMs_ = max(1UL, now);
+  }
+
+  bool sampled = sensorAdapter_.readingReady() || inCycle >= kSleepSensorWaitMs;
+  bool linkSettled = sleepLinkUpAtMs_ != 0 && now - sleepLinkUpAtMs_ >= kSleepConfigListenMs;
+  bool outOfTime = awake >= BBH_SLEEP_AWAKE_BUDGET_MS;
+  if (!outOfTime && !(sampled && (linkSettled || !wifiUp))) {
+    return;
+  }
+
+  publishOrBufferTelemetry();
+  if (mqtt_.connected()) {
+    drainTelemetryBuffer(BBH_SLEEP_DRAIN_MAX);
+  }
+  enterDeepSleep();
+}
+
+void BbhIotFirmwareCore::enterDeepSleep() {
+  // Sleep for the interval minus this cycle's awake time, so posts stay on a
+  // steady cadence. The RTC timer drifts a few percent; that is fine here.
+  const uint32_t intervalS = static_cast<uint32_t>(readingIntervalMinutes_) * 60UL;
+  const uint32_t awakeS = (millis() - (timerWake_ ? 0 : sleepCycleStartMs_)) / 1000UL;
+  uint32_t sleepS = intervalS > awakeS + kMinSleepSeconds ? intervalS - awakeS : kMinSleepSeconds;
+
+  rtcRuntimeAuthFailures = runtimeAuthFailures_;
+  logEvent(String("Deep sleep ") + sleepS + " s (awake " + millis() + " ms since boot, " + tbCount_ +
+           " buffered).");
+
+  // Clean MQTT disconnect: the broker then does NOT publish the offline will.
+  if (mqtt_.connected()) {
+    mqtt_.disconnect();
+  }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(50);  // let the last log line out (no Serial.flush(): it can stall on USB-CDC with no host)
+  bbhPlatformDeepSleep(sleepS);
 }
 
 void BbhIotFirmwareCore::initializePins() {
@@ -559,16 +707,26 @@ static const char* wifiStatusReason(wl_status_t status) {
   }
 }
 
-bool BbhIotFirmwareCore::connectWifi() {
+bool BbhIotFirmwareCore::connectWifi(bool allowPortal) {
   if (WiFi.status() == WL_CONNECTED) {
     ensureLocalServer();
     return true;
   }
 
+  bbhPlatformLogWifiDisconnects();
   WiFi.mode(WIFI_STA);
   WiFi.begin();
   applyWifiPerformanceProfile();
 
+  // Which network it is trying, and how long the saved password is (never the
+  // password itself): a mistyped one is usually the wrong length.
+  String savedSsid;
+  size_t savedPskLength = 0;
+  bbhPlatformSavedWifi(savedSsid, savedPskLength);
+  if (savedSsid.length() > 0) {
+    logEvent("WiFi joining \"" + savedSsid + "\" (saved password is " + String((unsigned)savedPskLength) +
+             " characters)");
+  }
   Serial.print("WiFi connecting");
   unsigned long startMs = millis();
   unsigned long lastBlinkMs = 0;
@@ -577,7 +735,8 @@ bool BbhIotFirmwareCore::connectWifi() {
   setBlueLed(false);
   setRedLed(false);
 
-  while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < config_.timing.wifiConnectTimeoutMs) {
+  const unsigned long timeoutMs = allowPortal ? config_.timing.wifiConnectTimeoutMs : BBH_SLEEP_WIFI_TIMEOUT_MS;
+  while (WiFi.status() != WL_CONNECTED && (millis() - startMs) < timeoutMs) {
     if (millis() - lastBlinkMs >= config_.timing.redBlinkMs) {
       redOn = !redOn;
       setRedLed(redOn);
@@ -596,6 +755,35 @@ bool BbhIotFirmwareCore::connectWifi() {
 
   setBlueLed(false);
   setRedLed(true);
+  if (!allowPortal) {
+    logEvent(String("WiFi connection failed: ") + wifiStatusReason(WiFi.status()) + ". No setup AP on a timer wake.");
+    return false;
+  }
+  // How well can we HEAR the network? The disconnect reason says what the router
+  // did; the signal says whether it could even hear us. Weaker than about -80 dBm,
+  // a router's silence (reason 2) is usually range, not a block.
+  if (savedSsid.length() > 0) {
+    WiFi.disconnect();
+    int found = WiFi.scanNetworks();
+    int best = -127, aps = 0, channel = 0;
+    for (int i = 0; i < found; i++) {
+      if (WiFi.SSID(i) == savedSsid) {
+        aps++;
+        if (WiFi.RSSI(i) > best) {
+          best = WiFi.RSSI(i);
+          channel = WiFi.channel(i);
+        }
+      }
+    }
+    WiFi.scanDelete();
+    if (aps == 0) {
+      logEvent("WiFi scan: \"" + savedSsid + "\" not heard at all (" + String(found) + " other networks seen)");
+    } else {
+      logEvent("WiFi scan: \"" + savedSsid + "\" heard from " + String(aps) + " access point(s), strongest " +
+               String(best) + " dBm on channel " + String(channel) +
+               (best < -80 ? " (weak: likely too far for the router to hear this board)" : " (good enough)"));
+    }
+  }
   logEvent(String("WiFi connection failed: ") + wifiStatusReason(WiFi.status()) + ". Starting setup AP...");
   return runOnboardingPortal(false);
 }
@@ -825,10 +1013,14 @@ bool BbhIotFirmwareCore::connectRuntimeMqtt() {
   if (WiFi.status() != WL_CONNECTED || !hasFinalConfig()) {
     return false;
   }
-  if (millis() - lastMqttAttemptAt_ < config_.timing.mqttRetryMs) {
+  // Deep sleep: 0 means "attempt now". Otherwise the first attempt after boot
+  // waits until millis() >= mqttRetryMs — seconds of awake radio on every wake.
+  // Always-on builds keep the original timing.
+  bool attemptNow = sleepMode_ && lastMqttAttemptAt_ == 0;
+  if (!attemptNow && millis() - lastMqttAttemptAt_ < config_.timing.mqttRetryMs) {
     return false;
   }
-  lastMqttAttemptAt_ = millis();
+  lastMqttAttemptAt_ = sleepMode_ ? max(1UL, millis()) : millis();
 
   mqtt_.begin(runtimeBrokerHost_, runtimeBrokerPort_, net_);
   mqtt_.setKeepAlive(runtimeKeepaliveSeconds_);
@@ -851,6 +1043,8 @@ bool BbhIotFirmwareCore::connectRuntimeMqtt() {
                  String(kMaxRuntimeAuthFailures) + "). Retrying with stored credentials.");
       } else {
         logEvent("Runtime MQTT auth denied repeatedly. Clearing stored runtime config and returning to bootstrap.");
+        refusedClaimId_ = lastClaimId_;
+        refusedPassword_ = String(runtimePassword_);
         runtimeAuthFailures_ = 0;
         clearFinalConfig();
         deviceMode_ = DEVICE_MODE_BOOTSTRAP;
@@ -1325,9 +1519,18 @@ void BbhIotFirmwareCore::onMqttMessage(String& topic, String& payload) {
     return;
   }
 
-  lastClaimId_ = String((const char*)(doc["claim_id"] | ""));
+  String claimId = String((const char*)(doc["claim_id"] | ""));
   String status = String((const char*)(doc["status"] | "unknown"));
   status.toLowerCase();
+  if (status == "approved" && claimId.length() > 0 && claimId == refusedClaimId_ &&
+      refusedPassword_ == String((const char*)(doc["mqtt"]["password"] | ""))) {
+    // The retained approval whose exact credentials were just refused (a rotation
+    // or re-approval carries new ones and is applied as normal): leave deviceMode_
+    // in bootstrap so the connect path publishes a fresh claim.
+    logEvent("Ignoring the stored approval " + claimId + ": its credentials were refused. Claiming again.");
+    return;
+  }
+  lastClaimId_ = claimId;
   lastBootstrapStatus_ = status;
 
   if (status == "pending") {
@@ -1419,6 +1622,30 @@ void BbhIotFirmwareCore::publishConfigAck(const String& rotationId) {
   logEvent(String("Config ACK ") + (ok ? "sent" : "failed") + " on " + stateTopic);
 }
 
+namespace {
+// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm): no
+// timegm() on these SDKs, and mktime() would apply the local zone.
+long daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const long era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (long)doe - 719468;
+}
+}  // namespace
+
+// "2026-11-16T09:15:00.123Z" (the backend's command `ts`) -> seconds since the epoch, UTC.
+bool BbhIotFirmwareCore::parseIsoUtc(const char* iso, time_t& out) {
+  int y, mo, d, h, mi, sec;
+  if (iso == nullptr || sscanf(iso, "%4d-%2d-%2dT%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &sec) != 6) {
+    return false;
+  }
+  if (y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  out = (time_t)(daysFromCivil(y, (unsigned)mo, (unsigned)d) * 86400L + h * 3600L + mi * 60L + sec);
+  return true;
+}
+
 void BbhIotFirmwareCore::handleActuatorCommand(const String& payload) {
   if (actuatorAdapter_ == nullptr) {
     return;
@@ -1443,9 +1670,29 @@ void BbhIotFirmwareCore::handleActuatorCommand(const String& payload) {
     return;
   }
 
+  // A `play` (a buzzer tune or beep pattern) is only worth sounding now. If the
+  // broker or the backend held it back through an outage it could arrive minutes
+  // or hours late, so drop one older than kMaxPlayAgeSeconds by its `ts`. Not
+  // ACKed: the backend never marks a play as the actuator's state, so nothing
+  // waits on it. Without a synced clock the age is unknown and it plays.
+  if (strcmp(command, "play") == 0 && isTimeValid()) {
+    time_t sentAt = 0;
+    if (parseIsoUtc(doc["ts"] | "", sentAt)) {
+      long age = (long)(time(nullptr) - sentAt);
+      if (age > kMaxPlayAgeSeconds) {
+        logEvent(String("Actuator command ") + actuatorKey + " -> play ignored: sent " + age + " s ago");
+        return;
+      }
+    }
+  }
+
   bool matched = actuatorAdapter_->applyCommand(actuatorKey, command, value);
+  // A `play` value is a whole tune; the 50-line event log (and /api/status) only
+  // needs its start.
+  String shownValue = String(value);
+  if (shownValue.length() > 40) shownValue = shownValue.substring(0, 40) + "...";
   logEvent(String("Actuator command ") + actuatorKey + " -> " + command +
-           (isBlank(value) ? "" : (String(" (") + value + ")")) +
+           (isBlank(value) ? "" : (String(" (") + shownValue + ")")) +
            (matched ? " applied" : " (unknown key)"));
 
   // ACK only a recognised command: publishing state closes the outstanding

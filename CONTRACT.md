@@ -235,6 +235,11 @@ resulting state back.
 ```
 
 - `command` is `on`, `off`, or `set`; `value` is required for `set` (e.g. a dimmer level).
+- `play` (automations only, 2026-11-16): `value` is an RTTTL tune (≤ 2000 chars) for a
+  buzzer to sound once. It is momentary: the backend never records it as the actuator's
+  desired state, and the device keeps reporting its held on/off. Devices drop a `play`
+  whose `ts` is more than 60 s old (once their clock is synced), so a tune delayed by an
+  outage never sounds late.
 - `command_id` is unique per command and should be echoed back for idempotent acks.
 
 **State** (device → `{topic_base}/state`, retain recommended so late subscribers see it):
