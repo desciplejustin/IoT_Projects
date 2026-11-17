@@ -133,6 +133,12 @@ cleanly and only faults at runtime.
 
 ## Creating a new device firmware project
 
+**Just another single-probe temperature box on a classic ESP32? Don't create a
+project.** Flash `Project7-Waterworks-Fans` env `temp_app` (`WITH_FANS=0`). It reads
+whichever DS18B20 is on GPIO4, declares only `probe_1`, and takes its identity from the
+MAC, so it needs no per-board edits. The step-by-step version is the "BBH IoT Field
+Guide" artifact, section 11.
+
 Work top-to-bottom. Mirror **Project4-C3-TempMonitor** (newest, cleanest example)
 or **Project1-ColdRoom-TempMonitor** (the documented reference).
 
@@ -158,6 +164,17 @@ or **Project1-ColdRoom-TempMonitor** (the documented reference).
      debounce from a non-blocking `poll()` you call in the sketch `loop()` **before**
      `firmwareCore.loop()`. Worked example: `Project5-UV-Monitor` (`ContactorSampler`).
 
+   - **Resistive analog probes** (soil-moisture fork + LM393 board, rain plate):
+     **power the probe from a GPIO only while sampling.** Constant DC electrolyses
+     the bare fork and it corrodes within weeks. Use the same non-blocking `poll()`
+     pattern: power on, settle ~200 ms, average a burst of `analogRead`s, power off.
+     `begin()` must leave the probe **off**, because the core calls it *before* the
+     setup portal, which can block for minutes. ESP8266 has one ADC (`A0`; the
+     NodeMCU divider scales 0–3.3 V to 0–1024), and back-to-back `analogRead()`
+     calls upset its WiFi, so space reads ≥ 5 ms apart. Calibrate dry (air) and wet
+     (water) raw values with a scan env and report canonical `%`. Worked example:
+     `Project8-Soil-Moisture` (`SoilSampler`).
+
    - **Actuator devices** (relays/buzzers/lights the backend drives) *additionally*
      implement `BbhActuatorAdapter` and construct the core with the **3-arg**
      `BbhIotFirmwareCore(config, sensorAdapter, actuatorAdapter)`. They still need a
@@ -171,11 +188,20 @@ or **Project1-ColdRoom-TempMonitor** (the documented reference).
    [pins](#board-pins--strapping-gotchas) for pin selection.
 
 4. **`platformio.ini`** — copy the Project4 pattern:
-   - `[platformio]` → `default_envs` + `extra_configs = ..\shared_libs\bbh_secrets.ini`.
+   - `[platformio]` → `default_envs` + `extra_configs = ../shared_libs/bbh_secrets.ini`.
    - `[env]` base: `platform`, `board`, `framework`, `monitor_speed = 115200`,
-     `lib_extra_dirs = ..\shared_libs`, `board_build.filesystem = littlefs`, and a
+     `lib_extra_dirs = ../shared_libs`, `board_build.filesystem = littlefs`, and a
      **pinned** `upload_port` / `monitor_port` (this bench has multiple serial
      boards — never rely on auto-detect; see [flashing](#build-flash-monitor)).
+   - **Classic ESP32 on espressif32 8.x: add `board_build.partitions = huge_app.csv`.**
+     The core links to ~1.43 MB, over the default 1.25 MB app slot (108.9%, link
+     fails). Not `min_spiffs.csv`: its small FS cannot hold the core's 256 KB
+     telemetry buffer (`/tbuf.bin`, 512 slots × 512 B). huge_app = 3 MB app + 896 KB
+     LittleFS, no second OTA slot (no OTA exists yet). Project7 does this; Projects
+     1 and 6 still need it before they build on espressif32 8.x (verified 2026-11-11).
+   - Use **forward slashes** in paths (`../shared_libs`): they work on Windows and
+     macOS, while `..\shared_libs` silently fails to resolve on macOS
+     (`BBHIotFirmwareCore.h: No such file or directory`).
    - `[env:{name}_scan]` — a sensor-ID / wiring scan helper (`-D SENSOR_ID_SCAN_ONLY=1`)
      to discover 1-wire ROM codes / verify inputs before wiring the real firmware.
      **Add `lib_ignore = BBHIotFirmwareCore` to this env.** The scan sketch doesn't
@@ -206,6 +232,14 @@ or **Project1-ColdRoom-TempMonitor** (the documented reference).
 Shared credentials live in **`shared_libs/bbh_secrets.ini`** (gitignored, single
 source of truth for all devices). It defines build flags for the setup-AP
 password, the local dashboard login, and the shared bootstrap MQTT identity.
+Its `[bbh_secrets]` section holds plain `name = value` lines (`bootstrap_username`,
+`bootstrap_password`, `bootstrap_client_id`, `local_username`, `local_password`,
+`setup_wifi_password`) plus a `build_flags` block that turns them into the
+`-D BBH_…` defines via `${bbh_secrets.<name>}`, so values need no `\"` escaping.
+The bootstrap pair is the backend's `IOT_MQTT_BOOTSTRAP_USERNAME` / `_PASSWORD`. Its
+readable copy is in the **live backend's `.env` (10.24.16.86)**, not on the
+BeagleBone: the broker stores only a hash. The file is per machine, so a new dev
+machine has to get those values from someone with backend access.
 Reference it via `${bbh_secrets.build_flags}`; **never** hard-code these values in
 `main.cpp` or a committed `platformio.ini`. Per-build overrides go in a gitignored
 `platformio_override.ini`. `.gitignore` already covers both — keep it that way.
@@ -321,6 +355,24 @@ The adapter contract:
 - `tick()` — called every `loop()`; render **time-based** output patterns here (e.g.
   a buzzer's on/off pulse cadence). **Never block** — no `delay()`; gate on `millis()`.
 
+**`play` — momentary tunes (2026-11-16).** IoT automations can send
+`command: "play"` with an RTTTL tune in `value` (≤2000 chars), e.g. from the
+"Notification arrives" trigger. The backend never stores a play as the actuator's
+desired state, so `reportState()` should keep reporting the *held* on/off only (a
+finished tune must not leave the control showing "on"). The core drops a `play`
+whose `ts` is more than `kMaxPlayAgeSeconds` (60 s) old once NTP has synced, so a
+tune held back by an outage never sounds late. Worked example:
+**`Project10-Ultrasonic-Distance` env `chime_app`** (`src/chime_app.cpp`: a
+non-blocking RTTTL player driven from `tick()`; beeper = rhythm, passive = notes).
+
+**Reusing a board whose device was deleted.** The approved bootstrap reply is
+retained on the broker per hardware id and deleting a device does not clear it, so
+a re-flashed board receives the OLD credentials first. The core now remembers the
+`claim_id` of an approval whose credentials were refused 5 times
+(`refusedClaimId_`) and skips it, so the board falls through to a fresh claim
+(about 30 s of refused logins first). Still delete the old device record before
+approving, or the claim re-provisions the old identity.
+
 **Onboarding an actuator device.** Actuators **are** declared in the bootstrap
 claim's optional `actuators[]` (`describeActuators()` → core adds the array), so they
 **auto-register on approval** — no manual Controls creation. But the claim is still
@@ -355,6 +407,13 @@ any "state blocked on backend" note as stale.
 - **Project1 esp32dev**: reset button is **GPIO0**. A serial reader that holds DTR
   low can trigger an *accidental* factory reset (wipes config) — beware when
   scripting the monitor. (The C3's native-USB reset on GPIO9 is not affected.)
+- **Core status LEDs are active-HIGH only** (`digitalWrite(pin, on ? HIGH : LOW)`).
+  The NodeMCU / ESP-12 onboard LEDs (GPIO2 on the module, GPIO16 on some boards)
+  are **active-LOW**, so pointing a core LED pin at one makes it read backwards
+  (dark when healthy). Either wire discrete LEDs (Project5) or set both core pins
+  to `-1` and drive the onboard LED from the sketch (Project8 lights GPIO2 while
+  sampling). A NodeMCU has **no power LED**, so "plugged in, no light" is normal.
+  Check that `/dev/cu.usbserial-*` appears instead.
 
 ## Bench: scan & identify a connected board
 
@@ -402,6 +461,61 @@ do this before assuming anything (COM numbers move between sessions):
 > Adding another chip family = one branch there + a backend shim, never a core
 > fork. (Project2 is still just a blink sketch, not a core user; Project5 is the
 > first ESP8266 device on the core.)
+
+**macOS bench.** Serial ports are `/dev/cu.usbserial-*`. Get VID:PID with
+`ioreg -p IOUSB -l -w0 | grep -E 'idVendor|idProduct|USB Product Name'` (values
+are decimal: 6790/29987 = `1A86:7523`, the CH340 on Project7's NodeMCU-32;
+4292/60000 = `10C4:EA60`, the CP2102 on Project8's NodeMCU at `/dev/cu.usbserial-0004`).
+PlatformIO is Homebrew's `pio`; there is no `~/.platformio/penv` on this Mac, so
+for a scripted serial read use pio's own Python, which has pyserial:
+`/opt/homebrew/Cellar/platformio/<ver>/libexec/bin/python` (the path is the
+shebang line of `/opt/homebrew/bin/pio`). esptool is
+`~/.platformio/packages/tool-esptool/esptool` and uses v5 syntax
+(`--before default-reset --after hard-reset flash-id`). If the port says
+"Resource busy", `lsof /dev/cu.usbserial-*` names the holder, usually Chrome's Web
+Serial (`tools/temperature-monitor.html`). **A board stuck on a dead broker** keeps its approved runtime config (broker host
+included) forever, retrying `Runtime MQTT connect failed: err=network_failed_connect
+(-3)` while the 512-slot buffer fills. The old dev brokers (`.64`, `.105`) are gone.
+Move it with the local page's Setup + *Refresh Runtime Credentials* (`/rebootstrap`),
+which needs that build's local login, or else erase, flash with the live broker,
+and re-onboard. **Opening the port auto-resets the board**:
+both a classic ESP32 and the CP2102 NodeMCU (ESP8266), even from pyserial with
+`dtr = rts = False` set before `open()`. That applies to a script and to a monitor.
+So never open it while someone is partway through the setup portal on their phone.
+To watch a board without repeated resets, open the port once with a background
+logger that appends timestamped lines to a gitignored `serial.log`, and tail that.
+Stop the logger before any upload.
+
+**Diagnosing "can't join Wi-Fi".** The core only logs `disconnected / still
+negotiating`. A throwaway sketch that reads the SDK-saved creds
+(`wifi_station_get_config_default`, prints password length/first-char case only)
+and records `onStationModeDisconnected` reasons separates the causes. Reason
+**2 AUTH_EXPIRE** in an unbroken run: on `bbh_iot` this is what a WRONG
+PASSWORD looks like (2026-11-16: two different boards, one never seen by the AP,
+both got only reason 2 with the same typed password, at -59/-64 dBm). Re-check the
+password (phone auto-capitalising the first letter is the usual culprit) before
+suspecting a MAC block. The core now logs each reason code, the saved SSID +
+password LENGTH, and the target's signal strength on a failed join. A few reason-2s before a
+successful join are normal on `bbh_iot` (seen on a working Project4 board); only an
+unbroken run of them means a block. **15 / 204** handshake
+timeout means a wrong password, and **201** means the SSID was not found.
+Diagnostic sketches for both chips were used on Project8.
+
+**`bbh_iot` is Huawei eKit, and a refused MAC usually means it has been
+blacklisted.** On 2026-11-12 an ESP8266 and then an ESP32-C3 both got only
+reason 2 AUTH_EXPIRE on `bbh_iot` (plain WPA2, -46 to -65 dBm, at full and
+reduced TX power), while the Project7 fan box joined the day before with nobody
+adding its MAC. Huawei WLAN's WPA2-PSK anti-brute-force detection puts a station
+that fails the handshake repeatedly on a **dynamic blacklist**, then drops its
+frames until the entry ages out. One mistyped password in the setup portal is
+enough, and the core keeps retrying. The core logs this as `WiFi connection failed:
+disconnected / still negotiating` / `*wm:[ERROR] Connect to new AP Failed`.
+Confirmed the same day: with the right password an ESP8266 (Project7
+`temp8266_app`) and the ESP32-C3s all join `bbh_iot` normally.
+Fix: in the eKit app, remove the board's MAC from the blacklist (and check the
+access-control trust list), confirm the real password, then re-enter it in the
+portal. Read the MAC with `esptool … flash-id` as soon as a board is plugged in.
+IoT devices may not use the staff network `BBH0`.
 
 ## Build, flash, monitor
 
@@ -529,6 +643,32 @@ Mosquitto dynamic-security broker. Firmware must match these exactly.
 7. **Re-bootstrap identity** — the same `hardware_id` re-claims to the **same**
    `device_key`, and existing credentials are **reused** when recoverable (fresh
    creds only for a brand-new device). Re-approval is still MANUAL.
+
+7b. **`device_key` collisions across ESP32 boards from one batch: the backend
+   handles them.** The backend names a device `SENSORNODE-` + the last 8 hex digits
+   of `hardware_id`. On ESP32 `hardware_id` is the factory MAC in **reversed** byte
+   order (kept on purpose, see the platform seam), so those 8 digits are the MAC's
+   first 4 bytes: the Espressif OUI plus one byte. Examples: MAC a4:cf:12:9a:57:b0 →
+   `SENSORNODE-9A12CFA4`. Boards from one batch can therefore produce the same
+   base key. Observed 2026-11-12: the Project4 C3 (hardware_id `60:8C:9B:C1:3D:E8`)
+   would have collided with the live *Holding Coldroom Sensor Node*
+   (`SENSORNODE-9BC13DE8`); approval gave it **`SENSORNODE-9BC13DE82`** (a numeric
+   suffix), and the coldroom node was untouched. So don't hard-code or predict
+   keys from the MAC; read the real one from the `Telemetry posted -> bbh/iot/<key>/…`
+   log line or the app.
+
+7c. **Adding a sensor to an already-approved device does NOT register it.** Sensors
+   are registered only from the claim at approval, and the approved `device_config`
+   stays **retained** on `bootstrap/reply/{hardware_id}`. The local *Refresh Runtime
+   Credentials* (`/rebootstrap`) clears the runtime config, but on reconnect the
+   device receives that retained approval straight away and goes back to runtime
+   **without publishing a new claim**. Verified 2026-11-12: Project7
+   `temp8266_2probe_app` re-applied a config listing only `probe_1`. So the new
+   key (e.g. `probe_2`) must be added on the backend (the IoT app's device
+   sensors, or an operator re-bootstrap that clears the retained reply). Until
+   then the server ignores readings for it. You can check a device's registered sensors
+   by reading its retained reply with the bootstrap login. Print only the
+   `sensors[]` list, never the credentials in it.
 
 8. **Credential rotation** (`POST /device-claims … rotate` → `rotateDeviceToken`)
    — graceful, never de-registers a live device:

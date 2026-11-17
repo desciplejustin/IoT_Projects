@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Distance Monitor</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #14181f; --muted: #5b6472;
+    --line: #e3e6eb; --accent: #1f6feb; --accent-soft: rgba(31,111,235,.12);
+    --warn: #b54708; --ok: #087443; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 4px 16px rgba(16,24,40,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d1117; --card: #161b22; --ink: #e6edf3; --muted: #9aa5b1;
+      --line: #2a313c; --accent: #58a6ff; --accent-soft: rgba(88,166,255,.15);
+      --warn: #f0a35c; --ok: #4ac26b; --shadow: 0 0 0 1px rgba(255,255,255,.06);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 48px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 10px 18px;
+    background: var(--accent); color: #fff; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .card { background: var(--card); border-radius: 16px; box-shadow: var(--shadow); padding: 24px; margin-top: 20px; }
+  .reading { display: flex; align-items: baseline; gap: 8px; }
+  .value { font-size: clamp(56px, 16vw, 104px); font-weight: 700; letter-spacing: -.03em;
+    font-variant-numeric: tabular-nums; line-height: 1; }
+  .unit { font-size: 24px; color: var(--muted); font-weight: 600; }
+  .status { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-top: 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.live { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .bar { position: relative; height: 12px; border-radius: 6px; background: var(--accent-soft); margin-top: 20px; overflow: hidden; }
+  .bar > div { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); border-radius: 6px; transition: width .25s; }
+  .scale { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
+  .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .v.on { color: var(--warn); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .buzzers { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; }
+  .buzzers .card { margin-top: 20px; display: flex; flex-direction: column; gap: 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .seg { display: inline-flex; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); padding: 3px; gap: 3px; }
+  .seg button { background: transparent; color: var(--ink); padding: 9px 20px; border-radius: 8px; }
+  .seg button.active { background: var(--accent); color: #fff; }
+  .pitch { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
+  .pitch input { flex: 1; accent-color: var(--accent); }
+  .pitch output { font-variant-numeric: tabular-nums; min-width: 66px; color: var(--ink); text-align: right; }
+  select, textarea { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 12px; }
+  select { flex: 1 1 180px; }
+  textarea { width: 100%; resize: vertical; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  select:disabled, textarea:disabled { opacity: .45; }
+  svg { width: 100%; height: 160px; display: block; margin-top: 12px; }
+  .help { color: var(--muted); font-size: 13px; }
+  .err { color: var(--warn); font-size: 13px; margin-top: 10px; min-height: 1em; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Distance monitor</h1>
+      <div class="sub">Ultrasonic sensor and two buzzers, live over USB</div>
+    </div>
+    <button id="connect">Connect board</button>
+  </header>
+
+  <section class="card">
+    <div class="reading"><span class="value" id="value">--</span><span class="unit">cm</span></div>
+    <div class="status"><span class="dot" id="dot"></span><span id="status">Not connected</span></div>
+    <div class="bar"><div id="fill"></div></div>
+    <div class="scale"><span>0</span><span>100</span><span>200</span><span>300</span><span>400 cm</span></div>
+    <div class="err" id="err"></div>
+  </section>
+
+  <div class="buzzers">
+    <section class="card">
+      <div class="row">
+        <div><div class="k">Buzzer 1 · beeper · pin 23</div><div class="v" id="b1State">--</div></div>
+        <div class="seg"><button id="b1On" disabled>On</button><button id="b1Off" disabled>Off</button></div>
+      </div>
+      <div class="help">Fixed 2.8 kHz tone. On and off only.</div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <div><div class="k">Buzzer 2 · passive · pin 22</div><div class="v" id="b2State">--</div></div>
+        <div class="seg"><button id="b2On" disabled>On</button><button id="b2Off" disabled>Off</button></div>
+      </div>
+      <label class="pitch">Pitch
+        <input type="range" id="pitch" min="200" max="4000" step="10" value="2000" disabled>
+        <output id="pitchVal">2000 Hz</output></label>
+      <div class="row">
+        <button id="scale" class="secondary" disabled>Play scale</button>
+        <span class="help" id="scaleMsg"></span>
+      </div>
+      <div class="k">Songs</div>
+      <div class="row">
+        <select id="songPick" disabled>
+          <option value="">Paste your own (RTTTL) ↓</option>
+        </select>
+        <div class="row" style="gap:8px">
+          <button id="songPlay" disabled>Play song</button>
+          <button id="songStop" class="secondary" disabled>Stop</button>
+        </div>
+      </div>
+      <textarea id="songText" rows="3" spellcheck="false" disabled
+        placeholder="name:d=4,o=5,b=120:c,d,e,f,g"></textarea>
+      <div class="help" id="songMsg">RTTTL is the old phone-ringtone format; search “&lt;song name&gt; rtttl” to find tunes.</div>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="stats">
+      <div><div class="k">Min</div><div class="v" id="min">--</div></div>
+      <div><div class="k">Average</div><div class="v" id="avg">--</div></div>
+      <div><div class="k">Max</div><div class="v" id="max">--</div></div>
+    </div>
+    <svg id="chart" viewBox="0 0 600 160" preserveAspectRatio="none" aria-label="Last 60 readings">
+      <path id="area" fill="var(--accent-soft)" stroke="none"></path>
+      <path id="line" fill="none" stroke="var(--accent)" stroke-width="2" vector-effect="non-scaling-stroke"></path>
+    </svg>
+    <div class="help">Last 60 readings (about 30 seconds). Stats cover the same window.</div>
+  </section>
+
+  <p class="help">Open this file in Chrome or Edge, click <b>Connect board</b> and pick the
+    usbserial port. Only one program can use the port at a time, so click <b>Disconnect</b>
+    before anyone uploads new firmware. Connecting restarts the board; readings start a second later.</p>
+</main>
+
+<script>
+const MAX_CM = 400, HISTORY = 60;
+const $ = id => document.getElementById(id);
+const CONTROLS = ['b1On', 'b1Off', 'b2On', 'b2Off', 'pitch', 'scale', 'songPick', 'songPlay', 'songStop', 'songText'];
+let port = null, reader = null, history = [], lastAt = 0;
+
+function setStatus(text, kind) {
+  $('status').textContent = text;
+  $('dot').className = 'dot' + (kind ? ' ' + kind : '');
+}
+
+// ---- distance ----
+function show(cm) {
+  lastAt = Date.now();
+  if (cm == null) {
+    $('value').textContent = '--';
+    setStatus('Live: no echo (no sensor, nothing in range, or aimed at something soft or angled)', 'warn');
+    return;
+  }
+  $('value').textContent = cm.toFixed(1);
+  $('fill').style.width = Math.min(100, cm / MAX_CM * 100) + '%';
+  setStatus('Live', 'live');
+  history.push(cm);
+  if (history.length > HISTORY) history.shift();
+  const min = Math.min(...history), max = Math.max(...history);
+  $('min').textContent = min.toFixed(1);
+  $('max').textContent = max.toFixed(1);
+  $('avg').textContent = (history.reduce((a, b) => a + b, 0) / history.length).toFixed(1);
+  draw(min, max);
+}
+
+function draw(min, max) {
+  const pad = Math.max(5, (max - min) * 0.15), lo = Math.max(0, min - pad), hi = max + pad;
+  const pts = history.map((v, i) => [i / (HISTORY - 1) * 600, 150 - (v - lo) / (hi - lo || 1) * 140]);
+  const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  $('line').setAttribute('d', d);
+  $('area').setAttribute('d', pts.length ? d + ` L${pts[pts.length - 1][0].toFixed(1)} 160 L0 160 Z` : '');
+}
+
+// ---- buzzers ----
+function showBuzzer(n, state, detail) {
+  const on = state === 'on';
+  const el = $('b' + n + 'State');
+  el.textContent = state == null ? '--' : (on ? 'On' : 'Off') + (on && detail ? ' · ' + detail : '');
+  el.className = 'v' + (on ? ' on' : '');
+  $('b' + n + 'On').classList.toggle('active', on);
+  $('b' + n + 'Off').classList.toggle('active', state === 'off');
+}
+
+function setControls(enabled) {
+  for (const id of CONTROLS) $(id).disabled = !enabled;
+  if (!enabled) { showBuzzer(1, null); showBuzzer(2, null); $('scaleMsg').textContent = ''; }
+}
+
+// Writes go through one queue: two overlapping getWriter() calls would throw.
+let sendChain = Promise.resolve();
+function send(text) {
+  sendChain = sendChain.then(async () => {
+    if (!port || !port.writable) return;
+    const w = port.writable.getWriter();
+    try { await w.write(new TextEncoder().encode(text + '\n')); }
+    catch (e) { $('err').textContent = 'Could not send: ' + e.message; }
+    finally { w.releaseLock(); }
+  });
+  return sendChain;
+}
+
+function handleLine(line) {
+  let m;
+  if ((m = line.match(/^buzzer([12]):\s*(on|off)(?:\s*\((\d+) Hz\))?/))) {
+    showBuzzer(Number(m[1]), m[2], m[3] ? m[3] + ' Hz' : '');
+    return;
+  }
+  if ((m = line.match(/^scale:\s*(\w+)/))) {
+    $('scaleMsg').textContent = m[1] === 'playing' ? 'Playing C4 to C5…' : '';
+    $('scale').disabled = m[1] === 'playing';
+    return;
+  }
+  if ((m = line.match(/distance:\s*([\d.]+)\s*cm/))) { show(parseFloat(m[1])); return; }
+  if (/^no echo/.test(line)) show(null);
+}
+
+// ---- serial ----
+async function connect() {
+  $('err').textContent = '';
+  if (!('serial' in navigator)) {
+    $('err').textContent = 'This browser has no Web Serial. Use desktop Chrome or Edge.';
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+  } catch (e) {
+    $('err').textContent = /busy|open/i.test(e.message)
+      ? 'The port is busy. Close any other serial monitor or upload and try again.'
+      : e.message;
+    port = null;
+    return;
+  }
+  // Pulse RST with GPIO0 high so the board restarts into the sketch, not download mode.
+  await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+  await new Promise(r => setTimeout(r, 120));
+  await port.setSignals({ requestToSend: false });
+
+  $('connect').textContent = 'Disconnect';
+  $('connect').className = 'secondary';
+  setStatus('Connected, waiting for readings…', '');
+  setControls(true);
+  readLoop();
+  // The board prints its buzzer states at boot; ask again in case we missed them.
+  setTimeout(() => { send('pitch ' + $('pitch').value); send('status'); }, 1500);
+}
+
+async function readLoop() {
+  const decoder = new TextDecoderStream();
+  const closed = port.readable.pipeTo(decoder.writable).catch(() => {});
+  reader = decoder.readable.getReader();
+  let buf = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        handleLine(buf.slice(0, i).trim());
+        buf = buf.slice(i + 1);
+      }
+    }
+  } catch (e) {
+    $('err').textContent = 'Lost the board: ' + e.message + ' (unplugged?)';
+  }
+  try { reader.releaseLock(); } catch {}
+  await closed;
+  try { await port.close(); } catch {}
+  port = null; reader = null;
+  clearTimeout(songTimer); songTimer = null;
+  setControls(false);
+  $('connect').textContent = 'Connect board';
+  $('connect').className = '';
+  setStatus('Not connected', '');
+}
+
+async function disconnect() {
+  if (reader) { try { await reader.cancel(); } catch {} }
+}
+
+// ---- songs (RTTTL) ----
+// Public-domain tunes to start with; anything else can be pasted into the box.
+const SONGS = {
+  'Twinkle Twinkle': 'Twinkle:d=4,o=5,b=120:c,c,g,g,a,a,2g,f,f,e,e,d,d,2c,g,g,f,f,e,e,2d,g,g,f,f,e,e,2d,c,c,g,g,a,a,2g,f,f,e,e,d,d,2c',
+  'Ode to Joy': 'OdeToJoy:d=4,o=5,b=120:e,e,f,g,g,f,e,d,c,c,d,e,e.,8d,2d,e,e,f,g,g,f,e,d,c,c,d,e,d.,8c,2c',
+  'Happy Birthday': 'HappyBirthday:d=4,o=5,b=110:8c.,16c,d,c,f,2e,8c.,16c,d,c,g,2f,8c.,16c,c6,a,f,e,2d,8a#.,16a#,a,f,g,2f',
+};
+for (const name of Object.keys(SONGS)) {
+  const o = document.createElement('option');
+  o.value = name; o.textContent = name;
+  $('songPick').appendChild(o);
+}
+$('songPick').addEventListener('change', () => {
+  if (SONGS[$('songPick').value]) $('songText').value = SONGS[$('songPick').value];
+});
+
+// Parse "name:d=4,o=5,b=120:8e6,p,c#.,..." into [{hz, ms}] (hz 0 = rest).
+function parseRtttl(text) {
+  // Accept "name:settings:notes", "settings:notes" (name lost in copying) or bare notes.
+  let parts = text.trim().replace(/\s+/g, '').split(':');
+  if (parts.length === 2) parts = ['', ...parts];
+  else if (parts.length === 1) parts = ['', '', parts[0]];
+  const set = { d: 4, o: 6, b: 63 };  // RTTTL defaults
+  if (!parts[2]) throw new Error('No notes found. Paste the whole line, e.g. d=4,o=5,b=120:c,d,e');
+  for (const kv of parts[1].split(',')) {
+    const [k, v] = kv.trim().toLowerCase().split('=');
+    if (k in set && Number(v)) set[k] = Number(v);
+  }
+  const wholeMs = 60000 / set.b * 4;
+  const SEMI = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11, h: 11 };
+  const notes = [];
+  for (const raw of parts.slice(2).join(':').split(',')) {
+    const t = raw.trim().toLowerCase();
+    if (!t) continue;
+    const m = t.match(/^(\d+)?([a-hp])(#?)(\.?)(\d)?(\.?)$/);
+    if (!m) throw new Error('Cannot read note "' + raw.trim() + '".');
+    let ms = wholeMs / (Number(m[1]) || set.d);
+    if (m[4] || m[6]) ms *= 1.5;
+    let hz = 0;
+    if (m[2] !== 'p') {
+      const octave = Number(m[5]) || set.o;
+      const n = SEMI[m[2]] + (m[3] ? 1 : 0);
+      hz = Math.round(440 * Math.pow(2, (n - 9) / 12 + (octave - 4)));
+    }
+    notes.push({ hz, ms });
+  }
+  if (!notes.length) throw new Error('No notes found.');
+  return notes;
+}
+
+let songTimer = null;
+function stopSong(msg) {
+  clearTimeout(songTimer);
+  songTimer = null;
+  send('note 0 1');
+  $('songMsg').textContent = msg || 'Stopped.';
+}
+
+function playSong() {
+  let notes;
+  try { notes = parseRtttl($('songText').value); }
+  catch (e) { $('songMsg').textContent = e.message; return; }
+  if (songTimer) stopSong();
+  send('buzz2 off');
+  const total = notes.reduce((a, n) => a + n.ms, 0);
+  $('songMsg').textContent = `Playing ${notes.length} notes (${(total / 1000).toFixed(1)} s)…`;
+  // Schedule against a fixed start time so serial/timer jitter doesn't add up.
+  const start = performance.now();
+  let i = 0, at = 0;
+  const step = () => {
+    if (i >= notes.length) { stopSong('Done.'); return; }
+    const { hz, ms } = notes[i++];
+    send('note ' + hz + ' ' + Math.max(1, Math.round(ms * 0.9)));  // small gap between notes
+    at += ms;
+    songTimer = setTimeout(step, Math.max(0, start + at - performance.now()));
+  };
+  step();
+}
+
+// ---- wiring up ----
+$('songPlay').addEventListener('click', playSong);
+$('songStop').addEventListener('click', () => stopSong());
+$('connect').addEventListener('click', () => (port ? disconnect() : connect()));
+$('b1On').addEventListener('click', () => send('buzz1 on'));
+$('b1Off').addEventListener('click', () => send('buzz1 off'));
+$('b2On').addEventListener('click', () => send('buzz2 on'));
+$('b2Off').addEventListener('click', () => send('buzz2 off'));
+$('scale').addEventListener('click', () => send('scale'));
+
+let pitchTimer = null;
+$('pitch').addEventListener('input', () => {
+  $('pitchVal').textContent = $('pitch').value + ' Hz';
+  // Retune live while dragging, at most ~15 updates a second.
+  if (!pitchTimer) pitchTimer = setTimeout(() => { pitchTimer = null; send('pitch ' + $('pitch').value); }, 70);
+});
+
+setInterval(() => {
+  if (port && lastAt && Date.now() - lastAt > 3000) setStatus('No data for ' + Math.round((Date.now() - lastAt) / 1000) + ' s', 'warn');
+}, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Temperature Monitor</title>
+<!--
+  Reads an ESP32 running the DS18B20 scan firmware (Project1, env esp32dev_scan) straight
+  over USB with the browser's Web Serial API. Chrome or Edge only. No server, no internet:
+  open this file, press Connect, pick the ESP32's port.
+  It parses lines like "Sensor 0 temp C: 24.62" (115200 baud).
+-->
+<style>
+:root {
+    --surface-0: #f4f4f2;
+    --surface-1: #fcfcfb;
+    --border: #e2e1dc;
+    --grid: #ebeae6;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #6b6a66;
+    --series-1: #2a78d6;
+    --series-2: #eb6834;
+    --series-3: #1baf7a;
+    --series-4: #eda100;
+    --good: #0ca30c;
+    --critical: #d03b3b;
+    --button: #2a78d6;
+    --button-text: #ffffff;
+    color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        --surface-0: #121211;
+        --surface-1: #1a1a19;
+        --border: #30302d;
+        --grid: #2a2a28;
+        --text-primary: #f0efec;
+        --text-secondary: #c3c2b7;
+        --text-muted: #9a998f;
+        --series-1: #3987e5;
+        --series-2: #d95926;
+        --series-3: #199e70;
+        --series-4: #c98500;
+        --button: #256abf;
+        color-scheme: dark;
+    }
+}
+:root[data-theme="dark"] {
+    --surface-0: #121211;
+    --surface-1: #1a1a19;
+    --border: #30302d;
+    --grid: #2a2a28;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #9a998f;
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --button: #256abf;
+    color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: var(--surface-0);
+    color: var(--text-primary);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
+
+.tm-head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+.tm-head h1 { font-size: 20px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+.tm-status { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 14px; }
+.tm-status i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); display: inline-block; }
+.tm-status[data-state="ok"] i { background: var(--good); }
+.tm-status[data-state="lost"] i, .tm-status[data-state="error"] i { background: var(--critical); }
+
+.tm-btn {
+    appearance: none; border: 0; border-radius: 8px; padding: 9px 16px;
+    background: var(--button); color: var(--button-text); font: inherit; font-weight: 600; cursor: pointer;
+}
+.tm-btn[data-variant="quiet"] { background: transparent; color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--border); }
+.tm-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.tm-btn:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+
+.tm-card {
+    background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 16px;
+}
+.tm-notice { color: var(--text-secondary); }
+.tm-notice[data-tone="critical"] { color: var(--critical); }
+.tm-notice:empty { display: none; }
+
+.tm-readouts { display: flex; flex-wrap: wrap; gap: 32px; align-items: flex-end; }
+.tm-readout .tm-label { color: var(--text-secondary); font-size: 13px; }
+.tm-readout .tm-value { font-size: 56px; font-weight: 600; line-height: 1.05; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.tm-readout .tm-value small { font-size: 22px; font-weight: 500; color: var(--text-secondary); margin-left: 4px; }
+.tm-readout .tm-sub { color: var(--text-muted); font-size: 13px; margin-top: 4px; }
+.tm-readout .tm-key { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 6px; border-radius: 1px; }
+.tm-range { display: flex; gap: 24px; color: var(--text-secondary); font-size: 13px; padding-bottom: 6px; }
+.tm-range b { display: block; color: var(--text-primary); font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.tm-chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+.tm-chart-head h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.tm-legend { display: flex; gap: 14px; color: var(--text-secondary); font-size: 13px; }
+.tm-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.tm-legend i { width: 14px; height: 2px; display: inline-block; border-radius: 1px; }
+.tm-chart { position: relative; }
+.tm-chart svg { display: block; width: 100%; height: 260px; touch-action: none; }
+.tm-chart text { fill: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tm-tip {
+    position: absolute; top: 8px; pointer-events: none; background: var(--surface-1);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); white-space: nowrap;
+}
+.tm-tip[hidden] { display: none; }
+.tm-tip .tm-tip-time { color: var(--text-secondary); font-size: 12px; }
+.tm-tip .tm-tip-row { display: flex; align-items: center; gap: 6px; }
+.tm-tip .tm-tip-row b { font-variant-numeric: tabular-nums; }
+.tm-tip .tm-tip-row i { width: 12px; height: 2px; display: inline-block; border-radius: 1px; }
+
+[hidden] { display: none !important; }
+.tm-fans { display: flex; flex-wrap: wrap; gap: 12px; }
+.tm-fan {
+    display: flex; align-items: center; gap: 14px; flex: 1 1 240px;
+    padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
+}
+.tm-fan-text { flex: 1 1 auto; }
+.tm-fan-name { font-weight: 600; }
+.tm-fan-state { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 13px; }
+.tm-fan-state i { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); display: inline-block; }
+.tm-fan[data-on="true"] .tm-fan-state i { background: var(--good); }
+
+details { margin-top: 4px; }
+details summary { cursor: pointer; color: var(--text-secondary); font-size: 14px; }
+table { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); }
+th { color: var(--text-secondary); font-weight: 500; }
+td.tm-num, th.tm-num { text-align: right; }
+pre {
+    margin: 10px 0 0; max-height: 260px; overflow: auto; background: var(--surface-0);
+    border-radius: 8px; padding: 10px; font-size: 12px; color: var(--text-secondary);
+}
+</style>
+</head>
+<body>
+<main>
+    <div class="tm-head">
+        <h1>Temperature monitor</h1>
+        <span class="tm-status" id="status" data-state="idle"><i></i><span id="statusText">Not connected</span></span>
+        <button class="tm-btn" id="connectBtn" type="button">Connect</button>
+    </div>
+
+    <p class="tm-card tm-notice" id="notice"></p>
+
+    <section class="tm-card">
+        <div class="tm-readouts" id="readouts">
+            <div class="tm-readout">
+                <div class="tm-label">Temperature</div>
+                <div class="tm-value">--<small>°C</small></div>
+                <div class="tm-sub">Press Connect and choose the ESP32 (usbserial)</div>
+            </div>
+        </div>
+    </section>
+
+    <section class="tm-card" id="fansCard" hidden>
+        <div class="tm-chart-head"><h2>Fans</h2></div>
+        <div class="tm-fans" id="fans"></div>
+    </section>
+
+    <section class="tm-card">
+        <div class="tm-chart-head">
+            <h2>Last 10 minutes</h2>
+            <div class="tm-legend" id="legend"></div>
+        </div>
+        <div class="tm-chart" id="chartWrap">
+            <svg id="chart" role="img" aria-label="Temperature over the last 10 minutes"></svg>
+            <div class="tm-tip" id="tip" hidden></div>
+        </div>
+    </section>
+
+    <section class="tm-card">
+        <details>
+            <summary>Readings table</summary>
+            <table>
+                <thead><tr><th>Time</th><th>Sensor</th><th class="tm-num">°C</th></tr></thead>
+                <tbody id="tableBody"></tbody>
+            </table>
+        </details>
+        <details>
+            <summary>What the ESP32 is printing</summary>
+            <pre id="log"></pre>
+        </details>
+    </section>
+</main>
+
+<script>
+(() => {
+    const WINDOW_MS = 10 * 60 * 1000;   // chart window
+    const KEEP_MS = 60 * 60 * 1000;     // history kept in memory
+    const GAP_MS = 15 * 1000;           // a longer silence breaks the line
+    const STALE_MS = 10 * 1000;         // "no new reading" warning after this
+    const LOG_LINES = 200;
+    const TEMP_RE = /Sensor\s+(\d+)\s+temp C:\s*(-?\d+(?:\.\d+)?)/;
+    const COUNT_RE = /DS18B20 detected:\s*(\d+)/;
+    const FAN_RE = /^Fan\s+(\d+):\s*(ON|OFF)\b/; // Project7 bench firmware reports its relays
+    const fans = new Map(); // number -> { on, pending }
+    const encoder = new TextEncoder();
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+
+    const $ = (id) => document.getElementById(id);
+    const sensors = new Map(); // index -> { index, points: [{at, t}], min, max, lastAt, fault }
+    const logLines = [];
+    let port = null;
+    let reader = null;
+    let userClosed = false;
+    let hoverX = null;
+
+    function sensor(index) {
+        if (!sensors.has(index)) sensors.set(index, { index, points: [], min: null, max: null, lastAt: 0, fault: false });
+        return sensors.get(index);
+    }
+    const seriesColor = (index) =>
+        getComputedStyle(document.documentElement).getPropertyValue(`--series-${(index % 4) + 1}`).trim();
+    const fmtT = (t) => t.toFixed(1);
+    const fmtClock = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    function setStatus(state, text) {
+        $('status').dataset.state = state;
+        $('statusText').textContent = text;
+        $('connectBtn').textContent = port ? 'Disconnect' : 'Connect';
+        $('connectBtn').dataset.variant = port ? 'quiet' : '';
+    }
+    function setNotice(text, tone) {
+        $('notice').textContent = text || '';
+        $('notice').dataset.tone = tone || '';
+    }
+
+    /* ── Serial ─────────────────────────────────────────────────────────── */
+
+    async function connect() {
+        try {
+            port = await navigator.serial.requestPort();
+        } catch (_) {
+            port = null;
+            return; // picker closed without choosing
+        }
+        try {
+            await port.open({ baudRate: 115200 });
+        } catch (_) {
+            port = null;
+            setStatus('error', 'Could not open the port');
+            setNotice('The port is busy. Close any other program reading the ESP32 (a serial monitor, PlatformIO, Arduino IDE), then press Connect again.', 'critical');
+            return;
+        }
+        // Restart the ESP32 (same as pressing its EN button) so it prints its start-up lines.
+        try {
+            await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+            await sleep(120);
+            await port.setSignals({ requestToSend: false });
+        } catch (_) { /* not every adapter supports it; readings still arrive */ }
+        userClosed = false;
+        setNotice('');
+        setStatus('ok', 'Connected, waiting for a reading');
+        readLoop();
+    }
+
+    async function disconnect() {
+        userClosed = true;
+        if (reader) await reader.cancel().catch(() => {});
+    }
+
+    async function readLoop() {
+        const decoder = new TextDecoderStream();
+        const piped = port.readable.pipeTo(decoder.writable).catch(() => {});
+        reader = decoder.readable.getReader();
+        let buf = '';
+        try {
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buf += value;
+                let nl;
+                while ((nl = buf.indexOf('\n')) >= 0) {
+                    handleLine(buf.slice(0, nl).replace(/\r$/, ''));
+                    buf = buf.slice(nl + 1);
+                }
+            }
+        } catch (_) { /* unplugged */ }
+        reader.releaseLock();
+        reader = null;
+        await piped;
+        try { await port.close(); } catch (_) {}
+        port = null;
+        if (userClosed) setStatus('idle', 'Not connected');
+        else setStatus('lost', 'Connection lost');
+        if (!userClosed) setNotice('The ESP32 stopped talking. Check the USB cable, then press Connect.', 'critical');
+        fans.clear(); // unknown once disconnected
+        renderFans();
+        render();
+    }
+
+    async function sendLine(text) {
+        if (!port || !port.writable) return;
+        const writer = port.writable.getWriter();
+        try {
+            await writer.write(encoder.encode(text + '\n'));
+        } finally {
+            writer.releaseLock();
+        }
+    }
+
+    /* ── Fans: the button shows what the board REPORTS, not what was clicked ── */
+
+    function renderFans() {
+        $('fansCard').hidden = fans.size === 0;
+        const box = $('fans');
+        box.replaceChildren();
+        for (const [n, f] of [...fans.entries()].sort((a, b) => a[0] - b[0])) {
+            const row = document.createElement('div');
+            row.className = 'tm-fan';
+            row.dataset.on = String(f.on);
+
+            const text = document.createElement('div');
+            text.className = 'tm-fan-text';
+            const name = document.createElement('div');
+            name.className = 'tm-fan-name';
+            name.textContent = `Fan ${n}`;
+            const state = document.createElement('span');
+            state.className = 'tm-fan-state';
+            state.append(document.createElement('i'), f.on ? 'On' : 'Off');
+            text.append(name, state);
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'tm-btn';
+            btn.dataset.variant = f.on ? 'quiet' : '';
+            btn.textContent = f.pending ? 'Switching…' : f.on ? 'Turn off' : 'Turn on';
+            btn.disabled = f.pending || !port;
+            btn.addEventListener('click', async () => {
+                f.pending = true;
+                renderFans();
+                // The board answers "Fan N: ON/OFF"; if it never does, give the button back.
+                setTimeout(() => { if (f.pending) { f.pending = false; renderFans(); } }, 3000);
+                try {
+                    await sendLine(`fan${n} ${f.on ? 'off' : 'on'}`);
+                } catch (_) {
+                    f.pending = false;
+                    renderFans();
+                }
+            });
+
+            row.append(text, btn);
+            box.append(row);
+        }
+    }
+
+    function handleLine(line) {
+        logLines.push(line);
+        if (logLines.length > LOG_LINES) logLines.shift();
+        $('log').textContent = logLines.join('\n');
+
+        const count = COUNT_RE.exec(line);
+        if (count && Number(count[1]) === 0) {
+            setNotice('The ESP32 is running but cannot find the sensor. Check the red, yellow and black wires and the resistor.', 'critical');
+        } else if (count) {
+            setNotice('');
+        }
+
+        const fan = FAN_RE.exec(line);
+        if (fan) {
+            fans.set(Number(fan[1]), { on: fan[2] === 'ON', pending: false });
+            renderFans();
+            return;
+        }
+
+        const m = TEMP_RE.exec(line);
+        if (!m) return;
+        const s = sensor(Number(m[1]));
+        const t = Number(m[2]);
+        const now = Date.now();
+        s.lastAt = now;
+        if (t <= -127) { // DallasTemperature's "no answer" value
+            s.fault = true;
+            render();
+            return;
+        }
+        s.fault = false;
+        if ($('status').dataset.state !== 'ok' || $('statusText').textContent !== 'Connected') setStatus('ok', 'Connected');
+        s.points.push({ at: now, t });
+        while (s.points.length && s.points[0].at < now - KEEP_MS) s.points.shift();
+        s.min = s.min === null ? t : Math.min(s.min, t);
+        s.max = s.max === null ? t : Math.max(s.max, t);
+        render();
+    }
+
+    /* ── Readouts, table ────────────────────────────────────────────────── */
+
+    function renderReadouts() {
+        if (!sensors.size) return;
+        const now = Date.now();
+        const multi = sensors.size > 1;
+        const box = $('readouts');
+        box.replaceChildren();
+        for (const s of [...sensors.values()].sort((a, b) => a.index - b.index)) {
+            const last = s.points[s.points.length - 1];
+            const el = document.createElement('div');
+            el.className = 'tm-readout';
+
+            const label = document.createElement('div');
+            label.className = 'tm-label';
+            if (multi) {
+                const key = document.createElement('i');
+                key.className = 'tm-key';
+                key.style.background = seriesColor(s.index);
+                label.append(key);
+            }
+            label.append(multi ? `Sensor ${s.index + 1}` : 'Temperature');
+
+            const value = document.createElement('div');
+            value.className = 'tm-value';
+            value.append(s.fault || !last ? '--' : fmtT(last.t));
+            const unit = document.createElement('small');
+            unit.textContent = '°C';
+            value.append(unit);
+
+            const sub = document.createElement('div');
+            sub.className = 'tm-sub';
+            const age = Math.round((now - s.lastAt) / 1000);
+            if (s.fault) sub.textContent = 'Sensor not answering: check its wires';
+            else if (now - s.lastAt > STALE_MS) sub.textContent = `No new reading for ${age} s`;
+            else sub.textContent = age <= 1 ? 'Updated just now' : `Updated ${age} s ago`;
+
+            el.append(label, value, sub);
+            box.append(el);
+        }
+        // Lowest / highest since connecting (first sensor when there is only one).
+        if (!multi) {
+            const s = [...sensors.values()][0];
+            if (s.min !== null) {
+                const range = document.createElement('div');
+                range.className = 'tm-range';
+                for (const [name, v] of [['Lowest', s.min], ['Highest', s.max]]) {
+                    const d = document.createElement('div');
+                    d.append(name);
+                    const b = document.createElement('b');
+                    b.textContent = `${fmtT(v)} °C`;
+                    d.append(b);
+                    range.append(d);
+                }
+                box.append(range);
+            }
+        }
+    }
+
+    function renderTable() {
+        const rows = [];
+        for (const s of sensors.values()) for (const p of s.points) rows.push({ ...p, index: s.index });
+        rows.sort((a, b) => b.at - a.at);
+        const body = $('tableBody');
+        body.replaceChildren();
+        for (const r of rows.slice(0, 30)) {
+            const tr = document.createElement('tr');
+            for (const [text, cls] of [[fmtClock(r.at), ''], [`Sensor ${r.index + 1}`, ''], [r.t.toFixed(2), 'tm-num']]) {
+                const td = document.createElement('td');
+                td.textContent = text;
+                if (cls) td.className = cls;
+                tr.append(td);
+            }
+            body.append(tr);
+        }
+    }
+
+    /* ── Chart ──────────────────────────────────────────────────────────── */
+
+    function niceStep(span) {
+        for (const step of [0.2, 0.5, 1, 2, 5, 10, 20]) if (span / step <= 5) return step;
+        return 50;
+    }
+
+    function svgEl(tag, attrs) {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+        return el;
+    }
+
+    let geom = null; // last drawn scales, used by the hover layer
+
+    function renderChart() {
+        const svg = $('chart');
+        const w = Math.max(280, svg.clientWidth || 600);
+        const h = 260;
+        const m = { l: 40, r: 16, t: 12, b: 26 };
+        svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        svg.replaceChildren();
+
+        const now = Date.now();
+        const series = [...sensors.values()]
+            .sort((a, b) => a.index - b.index)
+            .map((s) => ({ s, pts: s.points.filter((p) => p.at >= now - WINDOW_MS) }));
+        const all = series.flatMap((x) => x.pts);
+
+        // Legend only when there is more than one line.
+        const legend = $('legend');
+        legend.replaceChildren();
+        if (series.length > 1) {
+            for (const { s } of series) {
+                const item = document.createElement('span');
+                const key = document.createElement('i');
+                key.style.background = seriesColor(s.index);
+                item.append(key, `Sensor ${s.index + 1}`);
+                legend.append(item);
+            }
+        }
+
+        if (!all.length) {
+            const t = svgEl('text', { x: w / 2, y: h / 2, 'text-anchor': 'middle' });
+            t.textContent = port ? 'Waiting for the first reading…' : 'No readings yet';
+            svg.append(t);
+            geom = null;
+            return;
+        }
+
+        const earliest = Math.min(...all.map((p) => p.at));
+        const x1 = now;
+        const x0 = Math.max(now - WINDOW_MS, Math.min(earliest, now - 60 * 1000));
+        let lo = Math.min(...all.map((p) => p.t));
+        let hi = Math.max(...all.map((p) => p.t));
+        // A steady 15-35 °C scale, widened only when a reading goes outside it, so the
+        // line moves with the temperature instead of the scale moving under the line.
+        lo = Math.min(lo, 15);
+        hi = Math.max(hi, 35);
+        const step = niceStep(hi - lo);
+        lo = Math.floor(lo / step) * step;
+        hi = Math.ceil(hi / step) * step;
+
+        const X = (at) => m.l + ((at - x0) / (x1 - x0)) * (w - m.l - m.r);
+        const Y = (t) => m.t + (1 - (t - lo) / (hi - lo)) * (h - m.t - m.b);
+
+        // Recessive grid + y labels.
+        for (let v = lo; v <= hi + step / 2; v += step) {
+            const y = Y(v);
+            svg.append(svgEl('line', { x1: m.l, x2: w - m.r, y1: y, y2: y, stroke: 'var(--grid)', 'stroke-width': 1 }));
+            const label = svgEl('text', { x: m.l - 8, y: y + 4, 'text-anchor': 'end' });
+            label.textContent = step < 1 ? v.toFixed(1) : String(Math.round(v));
+            svg.append(label);
+        }
+        // x labels: start, middle, end.
+        for (const [at, anchor] of [[x0, 'start'], [(x0 + x1) / 2, 'middle'], [x1, 'end']]) {
+            const label = svgEl('text', { x: X(at), y: h - 6, 'text-anchor': anchor });
+            const short = x1 - x0 < 5 * 60 * 1000; // a short window needs seconds or the labels repeat
+            label.textContent = short
+                ? fmtClock(at)
+                : new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            svg.append(label);
+        }
+
+        // Lines (a silence longer than GAP_MS breaks the line rather than bridging it).
+        for (const { s, pts } of series) {
+            if (!pts.length) continue;
+            let d = '';
+            pts.forEach((p, i) => {
+                const cmd = i === 0 || p.at - pts[i - 1].at > GAP_MS ? 'M' : 'L';
+                d += `${cmd}${X(p.at).toFixed(1)},${Y(p.t).toFixed(1)}`;
+            });
+            svg.append(svgEl('path', {
+                d, fill: 'none', stroke: seriesColor(s.index), 'stroke-width': 2,
+                'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+            }));
+            const last = pts[pts.length - 1];
+            svg.append(svgEl('circle', {
+                cx: X(last.at), cy: Y(last.t), r: 4, fill: seriesColor(s.index),
+                stroke: 'var(--surface-1)', 'stroke-width': 2,
+            }));
+        }
+
+        const latest = series.map(({ s, pts }) => (pts.length ? `${fmtT(pts[pts.length - 1].t)} °C` : '')).join(', ');
+        svg.setAttribute('aria-label', `Temperature over the last 10 minutes, now ${latest}`);
+
+        geom = { X, Y, x0, x1, m, w, h, series };
+        drawHover();
+    }
+
+    function drawHover() {
+        const svg = $('chart');
+        const tip = $('tip');
+        svg.querySelectorAll('.tm-hover').forEach((n) => n.remove());
+        if (!geom || hoverX === null) { tip.hidden = true; return; }
+        const { X, Y, x0, x1, m, w, h, series } = geom;
+        const at = x0 + ((hoverX - m.l) / (w - m.l - m.r)) * (x1 - x0);
+
+        // Snap to the reading nearest the pointer, then show every sensor at that moment.
+        let snap = null;
+        for (const { pts } of series) for (const p of pts) if (!snap || Math.abs(p.at - at) < Math.abs(snap.at - at)) snap = p;
+        if (!snap) { tip.hidden = true; return; }
+        const x = X(snap.at);
+        const line = svgEl('line', { class: 'tm-hover', x1: x, x2: x, y1: m.t, y2: h - m.b, stroke: 'var(--text-muted)', 'stroke-width': 1 });
+        svg.append(line);
+
+        tip.replaceChildren();
+        const time = document.createElement('div');
+        time.className = 'tm-tip-time';
+        time.textContent = fmtClock(snap.at);
+        tip.append(time);
+        for (const { s, pts } of series) {
+            let near = null;
+            for (const p of pts) if (!near || Math.abs(p.at - snap.at) < Math.abs(near.at - snap.at)) near = p;
+            if (!near || Math.abs(near.at - snap.at) > GAP_MS) continue;
+            svg.append(svgEl('circle', {
+                class: 'tm-hover', cx: X(near.at), cy: Y(near.t), r: 4, fill: seriesColor(s.index),
+                stroke: 'var(--surface-1)', 'stroke-width': 2,
+            }));
+            const row = document.createElement('div');
+            row.className = 'tm-tip-row';
+            const key = document.createElement('i');
+            key.style.background = seriesColor(s.index);
+            const b = document.createElement('b');
+            b.textContent = `${near.t.toFixed(2)} °C`;
+            row.append(key, b);
+            if (series.length > 1) row.append(` Sensor ${s.index + 1}`);
+            tip.append(row);
+        }
+        tip.hidden = false;
+        const wrapW = $('chartWrap').clientWidth;
+        const scale = wrapW / w;
+        const px = x * scale;
+        const tipW = tip.offsetWidth;
+        tip.style.left = `${Math.min(Math.max(0, px + 12), wrapW - tipW)}px`;
+    }
+
+    function onPointer(e) {
+        const svg = $('chart');
+        const r = svg.getBoundingClientRect();
+        const vbW = Number(svg.getAttribute('viewBox')?.split(' ')[2]) || r.width;
+        const x = ((e.clientX - r.left) / r.width) * vbW;
+        hoverX = geom && x >= geom.m.l && x <= geom.w - geom.m.r ? x : null;
+        drawHover();
+    }
+
+    /* ── Wiring ─────────────────────────────────────────────────────────── */
+
+    function render() {
+        renderReadouts();
+        renderChart();
+        renderTable();
+    }
+
+    if (!('serial' in navigator)) {
+        $('connectBtn').disabled = true;
+        setNotice('This page talks to the ESP32 over USB, which only Chrome and Edge can do. Open this file in Chrome.', 'critical');
+    }
+
+    $('connectBtn').addEventListener('click', () => (port ? disconnect() : connect()));
+    $('chart').addEventListener('pointermove', onPointer);
+    $('chart').addEventListener('pointerleave', () => { hoverX = null; drawHover(); });
+    window.addEventListener('resize', renderChart);
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+    setInterval(() => { if (sensors.size) { renderReadouts(); renderChart(); } }, 1000);
+    if ('serial' in navigator) {
+        navigator.serial.addEventListener('disconnect', (e) => {
+            if (port && e.target === port) setNotice('The ESP32 was unplugged. Plug it back in and press Connect.', 'critical');
+        });
+    }
+    render();
+})();
+</script>
+</body>
+</html>
