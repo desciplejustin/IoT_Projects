@@ -5,3 +5,5 @@
 .vscode/ipch
 **/platformio_override.ini
 **/bbh_secrets.ini
+**/serial.log
+.DS_Store
