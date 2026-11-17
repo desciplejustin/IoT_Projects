@@ -54,6 +54,42 @@
       "platform": "espressif32",
       "framework": "arduino",
       "defaultEnv": "uvind_app"
+    },
+    {
+      "name": "Project7-Waterworks-Fans",
+      "path": "Project7-Waterworks-Fans",
+      "description": "ESP32 waterworks room: DS18B20 temperature + 3 fan relays driven by IoT-module automations (bootstrap/claim provisioning)",
+      "board": "esp32dev",
+      "platform": "espressif32",
+      "framework": "arduino",
+      "defaultEnv": "fans_app"
+    },
+    {
+      "name": "Project8-Soil-Moisture",
+      "path": "Project8-Soil-Moisture",
+      "description": "Soil moisture node: resistive fork + LM393 board, power-gated, moisture_1 in %. Live on an ESP32-C3-DevKitC-02 (soilc3_app); soilxiao_app is the deep-sleep battery build for a XIAO ESP32-C3; soil32_app / soil_app for ESP32 / ESP8266",
+      "board": "esp32-c3-devkitc-02",
+      "platform": "espressif32",
+      "framework": "arduino",
+      "defaultEnv": "soilc3_app"
+    },
+    {
+      "name": "Project9-LED-Blink",
+      "path": "Project9-LED-Blink",
+      "description": "ESP32 DevKit basic LED blink smoke test",
+      "board": "esp32dev",
+      "platform": "espressif32",
+      "framework": "arduino",
+      "defaultEnv": "esp32dev"
+    },
+    {
+      "name": "Project10-Ultrasonic-Distance",
+      "path": "Project10-Ultrasonic-Distance",
+      "description": "HY-SRF05 ultrasonic distance + PKB5 buzzer; chime_app plays a tune when an IoT notification arrives (ESP32; chime8266_app for ESP8266); sonar_test / buzzer32 bench tests",
+      "board": "esp32dev",
+      "platform": "espressif32",
+      "framework": "arduino",
+      "defaultEnv": "chime_app"
     }
   ]
 }
