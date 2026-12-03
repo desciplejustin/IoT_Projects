@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay control (USB)</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --ink: #14181f; --muted: #5b6472;
+    --line: #e3e6eb; --accent: #1f6feb; --on: #c4320a; --on-soft: rgba(196,50,10,.10);
+    --ok: #087443; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 4px 16px rgba(16,24,40,.06);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --card: #1c222b; --ink: #e6edf3; --muted: #9aa5b1;
+      --line: #2f3742; --accent: #58a6ff; --on: #ff7b52; --on-soft: rgba(255,123,82,.14);
+      --ok: #4ac26b; --shadow: 0 0 0 1px rgba(255,255,255,.07);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); }
+  main { max-width: 440px; margin: 48px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+  .card { background: var(--card); border-radius: 14px; box-shadow: var(--shadow); padding: 20px; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 12px 16px;
+           cursor: pointer; background: var(--accent); color: #fff; }
+  button.secondary { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #connect { width: 100%; }
+  .state { margin: 20px 0; padding: 22px; border-radius: 12px; text-align: center;
+           box-shadow: inset 0 0 0 1px var(--line); }
+  .state .label { font-size: 13px; color: var(--muted); }
+  .state .value { font-size: 40px; font-weight: 700; letter-spacing: .02em; }
+  .state.on { background: var(--on-soft); box-shadow: inset 0 0 0 1px var(--on); }
+  .state.on .value { color: var(--on); }
+  .state.off .value { color: var(--ok); }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  #on { background: var(--on); }
+  #pulse { width: 100%; margin-top: 10px; }
+  #status { margin-top: 14px; font-size: 14px; color: var(--muted); min-height: 1.5em; }
+  #err { color: var(--on); font-size: 14px; min-height: 1.5em; }
+  details { margin-top: 16px; font-size: 13px; color: var(--muted); }
+  pre { max-height: 160px; overflow: auto; margin: 8px 0 0; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Relay control</h1>
+  <p class="sub">Packhouse alarm, relay 1 (IN1 on D1). Over USB, needs the Project11
+    <code>selftest</code> firmware. Desktop Chrome or Edge.</p>
+  <div class="card">
+    <button id="connect">Connect to board</button>
+    <div class="state" id="stateBox">
+      <div class="label">Relay 1</div>
+      <div class="value" id="state">–</div>
+    </div>
+    <div class="row">
+      <button id="on" disabled>On</button>
+      <button id="off" class="secondary" disabled>Off</button>
+    </div>
+    <button id="pulse" class="secondary" disabled>Pulse 2 seconds</button>
+    <div id="status">Not connected.</div>
+    <div id="err"></div>
+    <details><summary>Serial log</summary><pre id="log"></pre></details>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const CONTROLS = ['on', 'off', 'pulse'];
+let port = null, reader = null, pulseTimer = null;
+
+function setControls(enabled) {
+  for (const id of CONTROLS) $(id).disabled = !enabled;
+  if (!enabled) showState(null);
+}
+
+function showState(on) {
+  $('state').textContent = on === null ? '–' : on ? 'ON' : 'OFF';
+  $('stateBox').className = 'state' + (on === null ? '' : on ? ' on' : ' off');
+}
+
+function log(line) {
+  const el = $('log');
+  el.textContent = (el.textContent + line + '\n').split('\n').slice(-60).join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+// Writes go through one queue: two overlapping getWriter() calls would throw.
+let sendChain = Promise.resolve();
+function send(text) {
+  sendChain = sendChain.then(async () => {
+    if (!port || !port.writable) return;
+    const w = port.writable.getWriter();
+    try { await w.write(new TextEncoder().encode(text + '\n')); log('> ' + text); }
+    catch (e) { $('err').textContent = 'Could not send: ' + e.message; }
+    finally { w.releaseLock(); }
+  });
+  return sendChain;
+}
+
+function handleLine(line) {
+  if (!line) return;
+  log(line);
+  const m = line.match(/^relay1:\s*(ON|OFF)/i);
+  if (m) {
+    showState(m[1].toUpperCase() === 'ON');
+    $('status').textContent = 'Board confirmed relay 1 ' + m[1].toUpperCase() + '.';
+    return;
+  }
+  if (/relay self-test/.test(line)) $('status').textContent = 'Board ready.';
+  if (/^Unknown command/.test(line)) $('err').textContent = 'The board did not understand that. Is the selftest firmware flashed?';
+}
+
+async function connect() {
+  $('err').textContent = '';
+  if (!('serial' in navigator)) {
+    $('err').textContent = 'This browser has no Web Serial. Use desktop Chrome or Edge.';
+    return;
+  }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+  } catch (e) {
+    $('err').textContent = /busy|open/i.test(e.message)
+      ? 'The port is busy. Close any other serial monitor or upload and try again.'
+      : e.message;
+    port = null;
+    return;
+  }
+  // Pulse RST with GPIO0 high so the board restarts into the sketch, not download mode.
+  await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+  await new Promise(r => setTimeout(r, 120));
+  await port.setSignals({ requestToSend: false });
+
+  $('connect').textContent = 'Disconnect';
+  $('connect').className = 'secondary';
+  $('status').textContent = 'Connected, waiting for the board…';
+  setControls(true);
+  readLoop();
+  setTimeout(() => send('status'), 1500);  // in case the boot banner was missed
+}
+
+async function readLoop() {
+  const decoder = new TextDecoderStream();
+  const closed = port.readable.pipeTo(decoder.writable).catch(() => {});
+  reader = decoder.readable.getReader();
+  let buf = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        handleLine(buf.slice(0, i).trim());
+        buf = buf.slice(i + 1);
+      }
+    }
+  } catch (e) {
+    $('err').textContent = 'Lost the board: ' + e.message + ' (unplugged?)';
+  }
+  try { reader.releaseLock(); } catch {}
+  await closed;
+  try { await port.close(); } catch {}
+  port = null; reader = null;
+  disconnected();
+}
+
+function disconnected() {
+  clearTimeout(pulseTimer);
+  $('connect').textContent = 'Connect to board';
+  $('connect').className = '';
+  $('status').textContent = 'Not connected.';
+  setControls(false);
+}
+
+async function disconnect() {
+  await send('all off');  // never leave the siren running when the page lets go
+  if (reader) { try { await reader.cancel(); } catch {} }
+}
+
+$('connect').onclick = () => (port ? disconnect() : connect());
+$('on').onclick = () => { clearTimeout(pulseTimer); send('r1 on'); };
+$('off').onclick = () => { clearTimeout(pulseTimer); send('r1 off'); };
+$('pulse').onclick = () => {
+  clearTimeout(pulseTimer);
+  send('r1 on');
+  pulseTimer = setTimeout(() => send('r1 off'), 2000);
+};
+</script>
+</body>
+</html>

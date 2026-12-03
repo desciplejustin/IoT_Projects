@@ -344,6 +344,18 @@ subscribes to `{topic_base}/command`, routes each `actuator_command` to
 authoritative in CONTRACT.md → *Actuator control* — don't re-document the fields.
 **Worked example: `Project6-UV-Indicator`** (4 relays + 2 buzzers).
 
+**Active-low relay boards (the black JQC-3FF-S-Z 2-channel boards): write the
+released level BEFORE `pinMode(OUTPUT)`.** `pinMode(OUTPUT)` alone drives the pin
+LOW, which pulls an active-low relay in until the next write, and a relay-change
+gap (`RELAY_SWITCH_GAP_MS`) in the boot path stretches that into a ~500 ms pull-in
+on every restart (a siren chirp). Do `digitalWrite(pin, HIGH); pinMode(pin, OUTPUT);`
+and set the boot state directly, not through the gap-delayed setter. Project11
+does this; Project7 `fans_app` does not (fan_2/fan_3 likely blip at boot). Power the
+board's VCC from Vin (5 V), never 3V3: the 5 V coils won't pull in on 3.3 V. For a
+quick wiring test without Wi-Fi, Project11's `selftest` env plus
+`tools/relay-control.html` (Chrome Web Serial: On / Off / Pulse) switch a relay over
+USB.
+
 The adapter contract:
 - `describeActuators(out, max, outCount)` — declare each output (`actuator_key`,
   `actuator_name`, `actuator_type`) for the claim's `actuators[]`.
@@ -490,11 +502,18 @@ Stop the logger before any upload.
 negotiating`. A throwaway sketch that reads the SDK-saved creds
 (`wifi_station_get_config_default`, prints password length/first-char case only)
 and records `onStationModeDisconnected` reasons separates the causes. Reason
-**2 AUTH_EXPIRE** in an unbroken run: on `bbh_iot` this is what a WRONG
-PASSWORD looks like (2026-11-16: two different boards, one never seen by the AP,
-both got only reason 2 with the same typed password, at -59/-64 dBm). Re-check the
-password (phone auto-capitalising the first letter is the usual culprit) before
-suspecting a MAC block. The core now logs each reason code, the saved SSID +
+**2 AUTH_EXPIRE** in an unbroken run means `bbh_iot` is refusing the station, and
+on its own it does NOT say why. On 2026-11-16 it was a wrong password (two boards,
+-59/-64 dBm). On 2026-12-03 (Project11) it came with a password that worked: two
+ESP8266s got reason 2 or a SILENT 45 s timeout (no reason code, status `idle`) at
+-63 dBm, while the same freshly typed password joined a MacBook, an iPhone and a
+Honor/Huawei phone, and failed on several Android phones. The router was refusing
+by device type, cause unresolved (see Project11 PROJECT.md). The quickest
+discriminator: type the same password into a phone. If the phone fails too, check
+the password; if some devices join and others don't, it is router-side, so read the
+eKit failure log for the board's MAC. Re-check the password (phone
+auto-capitalising the first letter is the usual culprit) before suspecting a MAC
+block. The core now logs each reason code, the saved SSID +
 password LENGTH, and the target's signal strength on a failed join. A few reason-2s before a
 successful join are normal on `bbh_iot` (seen on a working Project4 board); only an
 unbroken run of them means a block. **15 / 204** handshake
@@ -515,7 +534,9 @@ Confirmed the same day: with the right password an ESP8266 (Project7
 Fix: in the eKit app, remove the board's MAC from the blacklist (and check the
 access-control trust list), confirm the real password, then re-enter it in the
 portal. Read the MAC with `esptool … flash-id` as soon as a board is plugged in.
-IoT devices may not use the staff network `BBH0`.
+IoT devices may not use the staff network `BBH0`. `Manager` is another SSID on
+the same Huawei APs (same 2 APs, channel 6), so it shares any refusal and is not
+an independent test; for that use a phone hotspot (one AP in the scan).
 
 ## Build, flash, monitor
 

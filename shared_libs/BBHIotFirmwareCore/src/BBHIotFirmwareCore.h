@@ -213,6 +213,8 @@ class BbhIotFirmwareCore {
   // A `play` command older than this (by its `ts`) is dropped, not sounded late.
   static constexpr long kMaxPlayAgeSeconds = 60;
   void publishConfigAck(const String& rotationId);
+  // Sends the ACKs that the MQTT receive callback queued (see flushDeferredAcks()).
+  void flushDeferredAcks();
   void publishRuntimeStatus(const char* state);
   bool buildTelemetryRecord(String& outJson);
   bool publishTelemetryRecord(const String& json);
@@ -277,6 +279,11 @@ class BbhIotFirmwareCore {
   bool bootstrapClaimPublished_;
   bool bootstrapClaimPending_;
   bool mqttReconnectRequested_;
+  // Set inside the MQTT receive callback, sent from loop() right after mqtt_.loop():
+  // the client must not publish from its own callback (see flushDeferredAcks()).
+  bool actuatorStateAckPending_;
+  bool configAckPending_;
+  String pendingConfigRotationId_;
   unsigned long resetPressStartMs_;
   unsigned long resetLastBlinkMs_;
   unsigned long lastTelemetryAt_;
@@ -334,6 +341,9 @@ class BbhIotFirmwareCore {
   BbhTelemetryReading latestReadings_[kMaxSensors];
   size_t latestReadingCount_;
   bool fsReady_;
+  // True once Wi-Fi has joined since this boot: a later loss is a dropout, not a
+  // missing/changed network, so connectWifi() reboots instead of opening the portal.
+  bool wifiJoinedThisBoot_;
   bool timeValid_;
   bool ntpConfigured_;
   uint16_t tbHead_;

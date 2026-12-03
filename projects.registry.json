@@ -90,6 +90,15 @@
       "platform": "espressif32",
       "framework": "arduino",
       "defaultEnv": "chime_app"
+    },
+    {
+      "name": "Project11-Packhouse-Alarm",
+      "path": "Project11-Packhouse-Alarm",
+      "description": "ESP8266 NodeMCU packhouse alarm: 2-channel active-low relay board (alarm_1/alarm_2) switched by the IoT module, relay-position `state` sensors for onboarding; selftest env for wiring",
+      "board": "nodemcuv2",
+      "platform": "espressif8266",
+      "framework": "arduino",
+      "defaultEnv": "alarm_app"
     }
   ]
 }

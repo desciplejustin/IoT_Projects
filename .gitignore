@@ -7,3 +7,9 @@
 **/bbh_secrets.ini
 **/serial.log
 .DS_Store
+bb-secrets.txt
+bb-found.txt
+/tools/bb-secrets.txt
+/tools/bb-found.txt
+__pycache__/
+*.pyc

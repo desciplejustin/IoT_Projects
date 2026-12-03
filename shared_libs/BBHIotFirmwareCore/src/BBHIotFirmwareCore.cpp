@@ -149,6 +149,8 @@ BbhIotFirmwareCore::BbhIotFirmwareCore(
       bootstrapClaimPublished_(false),
       bootstrapClaimPending_(false),
       mqttReconnectRequested_(false),
+      actuatorStateAckPending_(false),
+      configAckPending_(false),
       resetPressStartMs_(0),
       resetLastBlinkMs_(0),
       lastTelemetryAt_(0),
@@ -174,6 +176,7 @@ BbhIotFirmwareCore::BbhIotFirmwareCore(
       sensorDefCount_(0),
       latestReadingCount_(0),
       fsReady_(false),
+      wifiJoinedThisBoot_(false),
       timeValid_(false),
       ntpConfigured_(false),
       tbHead_(0),
@@ -304,6 +307,7 @@ void BbhIotFirmwareCore::loop() {
   }
 
   mqtt_.loop();
+  flushDeferredAcks();  // before a reboot or the next loop's scheduled reconnect
 
   if (rebootRequested_) {
     delay(100);
@@ -407,6 +411,7 @@ void BbhIotFirmwareCore::sleepCycleTick() {
     connectRuntimeMqtt();
   }
   mqtt_.loop();
+  flushDeferredAcks();
   if (deviceMode_ != DEVICE_MODE_RUNTIME) {
     return;  // auth was revoked: back in bootstrap, stay awake to re-claim
   }
@@ -709,6 +714,7 @@ static const char* wifiStatusReason(wl_status_t status) {
 
 bool BbhIotFirmwareCore::connectWifi(bool allowPortal) {
   if (WiFi.status() == WL_CONNECTED) {
+    wifiJoinedThisBoot_ = true;
     ensureLocalServer();
     return true;
   }
@@ -748,6 +754,7 @@ bool BbhIotFirmwareCore::connectWifi(bool allowPortal) {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
+    wifiJoinedThisBoot_ = true;
     ensureLocalServer();
     logEvent("WiFi connected, IP: " + WiFi.localIP().toString() + ", RSSI: " + String(WiFi.RSSI()) + " dBm");
     return true;
@@ -758,6 +765,19 @@ bool BbhIotFirmwareCore::connectWifi(bool allowPortal) {
   if (!allowPortal) {
     logEvent(String("WiFi connection failed: ") + wifiStatusReason(WiFi.status()) + ". No setup AP on a timer wake.");
     return false;
+  }
+  // Joined earlier this boot, so the saved network is right: this is a dropout.
+  // A burst of electrical noise (mains fans switching, Waterworks 2026-11-18) can
+  // leave the ESP8266 radio deaf ("network not found" forever) until the chip
+  // resets, while a reset brings it straight back. Reboot rather than block in the
+  // setup portal; buffered telemetry is in LittleFS and survives. If the network
+  // is really gone, the fresh boot has not joined yet and falls through to the
+  // portal below as before, so this cannot become a tight reboot loop.
+  if (wifiJoinedThisBoot_) {
+    logEvent(String("WiFi lost after joining (") + wifiStatusReason(WiFi.status()) +
+             "); rebooting to reset the radio.");
+    delay(200);
+    ESP.restart();
   }
   // How well can we HEAR the network? The disconnect reason says what the router
   // did; the signal says whether it could even hear us. Weaker than about -80 dBm,
@@ -1091,6 +1111,9 @@ void BbhIotFirmwareCore::performPendingMqttReconnect() {
   if (!mqttReconnectRequested_) {
     return;
   }
+  // A config push received during a later publish's wait is still owed its ACK on
+  // the CURRENT session: send it before dropping that session.
+  flushDeferredAcks();
   mqttReconnectRequested_ = false;
   if (mqtt_.connected()) {
     mqtt_.disconnect();
@@ -1342,15 +1365,31 @@ void BbhIotFirmwareCore::initTelemetryBuffer() {
   }
 
   // Pre-size the ring file so every slot seek/write stays within the file.
+  // Grow it by APPENDING zeros: ESP8266 LittleFS refuses a seek() past the end of
+  // a file (returns false, file stays empty), so the old seek-then-write-1-byte
+  // trick left the file at 0 bytes and every enqueue failed its seek — on an
+  // ESP8266 nothing was ever buffered (Waterworks fans, 2026-11-18).
   File f = LittleFS.open(kTelemetryBufferPath, LittleFS.exists(kTelemetryBufferPath) ? "r+" : "w+");
   if (f) {
     uint32_t needed = static_cast<uint32_t>(kTelemetryBufferCapacity) * kTelemetrySlotSize;
     if (f.size() < needed) {
-      f.seek(needed - 1);
-      uint8_t zero = 0;
-      f.write(&zero, 1);
+      static const uint8_t zeros[256] = {0};
+      f.seek(f.size());  // the end itself is a legal seek on every platform
+      while (f.size() < needed) {
+        uint32_t chunk = min<uint32_t>(sizeof(zeros), needed - f.size());
+        if (f.write(zeros, chunk) != chunk) {
+          break;
+        }
+        yield();  // ~256 KB on first boot: keep the watchdog fed
+      }
     }
+    bool sized = f.size() >= needed;
     f.close();
+    if (!sized) {
+      fsReady_ = false;
+      logEvent("Telemetry buffer could not be pre-sized (filesystem full?); buffering disabled.");
+      return;
+    }
   } else {
     fsReady_ = false;
     logEvent("Telemetry buffer file open failed; buffering disabled.");
@@ -1401,6 +1440,7 @@ bool BbhIotFirmwareCore::telemetryBufferEnqueue(const String& json) {
   }
   if (!f.seek(static_cast<uint32_t>(tail) * kTelemetrySlotSize)) {
     f.close();
+    logEvent("Telemetry buffer seek failed (enqueue).");
     return false;
   }
   uint16_t len = static_cast<uint16_t>(json.length());
@@ -1596,7 +1636,11 @@ void BbhIotFirmwareCore::handleRuntimeConfigMessage(const String& payload) {
   // new credentials. The reconnect then comes up on the new credentials; the
   // auth-retry tolerance covers the brief window while the broker catches up.
   runtimeAuthFailures_ = 0;
-  publishConfigAck(rotationId);
+  // Queued, not sent here: this runs inside the MQTT receive callback. loop()
+  // sends it right after mqtt_.loop(), i.e. still BEFORE the reconnect below,
+  // which is only performed at the top of the next loop().
+  configAckPending_ = true;
+  pendingConfigRotationId_ = rotationId;
   logEvent("Runtime credentials updated via config push.");
   requestMqttReconnect("runtime credentials updated via config push");
 }
@@ -1618,7 +1662,6 @@ void BbhIotFirmwareCore::publishConfigAck(const String& rotationId) {
   serializeJson(doc, payload);
   String stateTopic = String(runtimeTopicBase_) + "/state";
   bool ok = mqtt_.publish(stateTopic, payload, false, runtimeQos_);
-  mqtt_.loop();  // nudge the client to flush the ACK before the pending reconnect.
   logEvent(String("Config ACK ") + (ok ? "sent" : "failed") + " on " + stateTopic);
 }
 
@@ -1698,7 +1741,25 @@ void BbhIotFirmwareCore::handleActuatorCommand(const String& payload) {
   // ACK only a recognised command: publishing state closes the outstanding
   // command_id and updates current_state on the backend (it reconciles by
   // actuator_key, not command_id). An unknown key leaves the command open.
+  // Queued, not sent here: this runs inside the MQTT receive callback, and the
+  // client must not publish from it. A QoS 1 publish waits for its PUBACK, the
+  // next command arriving in that wait was handled NESTED inside this one, and
+  // the confused session dropped (two fans switched in the same second,
+  // 2026-11-18). One flag is enough: the state message carries every actuator.
   if (matched) {
+    actuatorStateAckPending_ = true;
+  }
+}
+
+void BbhIotFirmwareCore::flushDeferredAcks() {
+  if (configAckPending_) {
+    configAckPending_ = false;
+    publishConfigAck(pendingConfigRotationId_);
+    pendingConfigRotationId_ = "";
+  }
+  if (actuatorStateAckPending_) {
+    // Cleared even when offline: every (re)connect publishes the full state anyway.
+    actuatorStateAckPending_ = false;
     publishActuatorState(true);
   }
 }
@@ -1730,7 +1791,6 @@ void BbhIotFirmwareCore::publishActuatorState(bool retain) {
   serializeJson(doc, payload);
   String stateTopic = String(runtimeTopicBase_) + "/state";
   bool ok = mqtt_.publish(stateTopic, payload, retain, runtimeQos_);
-  mqtt_.loop();  // flush the ACK promptly
   logEvent(String("Actuator state ") + (ok ? "published" : "failed") + " (" + count +
            ") on " + stateTopic);
 }

@@ -22,7 +22,7 @@
 #endif
 
 #if WITH_FANS
-#define NODE_FIRMWARE_VERSION "waterworks-fans-1.1.0"
+#define NODE_FIRMWARE_VERSION "waterworks-fans-1.3.0"
 #define NODE_SETUP_AP_PREFIX "FANS-SETUP"
 #define NODE_LOCATION_HINT "Waterworks"
 #else
@@ -62,8 +62,12 @@
 // ---- Pins (raw GPIO numbers) ----
 // esp32dev: the board's P<n>/D<n> label == GPIO n.
 // ESP8266 NodeMCU (env:temp8266_app): GPIO4 is the terminal labelled D2.
-// DS18B20 data line, 4.7k pull-up to 3V3.
-static const uint8_t ONE_WIRE_PIN = 4;
+// DS18B20 data line, 4.7k pull-up to 3V3. A build can move it with
+// -D ONE_WIRE_PIN_NUM=<gpio> (avoid 0/2/5/12/15 strapping, 6-11 flash, 34-39 input-only).
+#ifndef ONE_WIRE_PIN_NUM
+#define ONE_WIRE_PIN_NUM 4
+#endif
+static const uint8_t ONE_WIRE_PIN = ONE_WIRE_PIN_NUM;
 
 #if defined(ARDUINO_ARCH_ESP8266)
 // The NodeMCU's onboard LED (GPIO2) is active-LOW and the core drives LEDs
@@ -116,11 +120,28 @@ static OneWire oneWire(ONE_WIRE_PIN);
 static DallasTemperature ds18b20(&oneWire);
 static bool fanOn[kFanCount] = {false};
 
+// Minimum gap between two relay CHANGES. Several mains fans switching in the same
+// instant made enough noise to leave the ESP8266 Wi-Fi radio deaf (2026-11-18);
+// spacing them out spreads the inrush. Small enough to feel instant in the app.
+#ifndef RELAY_SWITCH_GAP_MS
+#define RELAY_SWITCH_GAP_MS 500
+#endif
+static unsigned long lastRelayChangeMs = 0;
+static bool relayChangedOnce = false;
+
 static void setFan(size_t i, bool on) {
   if (i >= kFanCount) return;
   fanOn[i] = on;
   bool energise = FAN_RUNS_WHEN_RELAY_RELEASED ? !on : on;
-  digitalWrite(kFans[i].pin, (RELAY_ACTIVE_LOW ? !energise : energise) ? HIGH : LOW);
+  int level = (RELAY_ACTIVE_LOW ? !energise : energise) ? HIGH : LOW;
+  if (digitalRead(kFans[i].pin) == level && relayChangedOnce) return;  // no change
+  unsigned long since = millis() - lastRelayChangeMs;
+  if (relayChangedOnce && since < RELAY_SWITCH_GAP_MS) {
+    delay(RELAY_SWITCH_GAP_MS - since);
+  }
+  digitalWrite(kFans[i].pin, level);
+  lastRelayChangeMs = millis();
+  relayChangedOnce = true;
 }
 
 // `on`/`off` are the norm; `set` treats a truthy value as ON so a generic switch
@@ -188,7 +209,8 @@ class RoomTempSensorAdapter : public BbhSensorAdapter {
                     probePinned[p] ? kProbeRoms[p] : "bus order (not pinned)");
     }
     if (found < TEMP_PROBE_COUNT) {
-      Serial.println("Warning: fewer DS18B20s than configured on GPIO4 (check wiring and the 4.7k pull-up).");
+      Serial.printf("Warning: fewer DS18B20s than configured on GPIO%u (check wiring and the 4.7k pull-up).\n",
+                    (unsigned)ONE_WIRE_PIN);
     }
   }
 
