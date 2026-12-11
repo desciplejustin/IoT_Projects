@@ -285,6 +285,11 @@ void BbhIotFirmwareCore::loop() {
     // Render time-based output patterns (e.g. buzzer pulse cadence) every loop,
     // independent of MQTT — a commanded-on buzzer keeps pulsing across a reconnect.
     actuatorAdapter_->tick();
+    // Self-initiated change (one-shot pattern ended): report it. If MQTT is down
+    // this is a no-op, and the next runtime connect publishes the state anyway.
+    if (actuatorAdapter_->consumeStateChanged()) {
+      publishActuatorState(true);
+    }
   }
   if (localServerStarted_) {
     localServer_.handleClient();

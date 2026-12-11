@@ -81,6 +81,11 @@ class BbhActuatorAdapter {
   // Non-blocking render tick, called every loop() — drive time-based output
   // patterns here (e.g. a buzzer's on/off pulse cadence). MUST NOT block.
   virtual void tick() {}
+  // Polled every loop() after tick(). Return true ONCE when an actuator's state
+  // changed without a command (e.g. a one-shot pattern finished and switched itself
+  // off); the core then re-publishes the full state so the backend's current_state
+  // follows. Default: state only changes on command.
+  virtual bool consumeStateChanged() { return false; }
 };
 
 struct BbhBootstrapDefaults {

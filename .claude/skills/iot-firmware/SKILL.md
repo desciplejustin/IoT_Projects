@@ -366,6 +366,26 @@ The adapter contract:
   string literals); this is the ACK body + the retained connect publish.
 - `tick()` — called every `loop()`; render **time-based** output patterns here (e.g.
   a buzzer's on/off pulse cadence). **Never block** — no `delay()`; gate on `millis()`.
+- `consumeStateChanged()` (optional, default `false`) — polled after `tick()`; return
+  `true` **once** when state changed *without* a command, and the core re-publishes
+  `{topic_base}/state`. Needed for **one-shot / self-clearing** actuators (an `on`
+  runs a timed pattern, then reports `off` by itself) — otherwise the backend's
+  `current_state` stays `on` forever. Worked example: `Project7-HR-Siren`.
+
+**Never publish from inside the MQTT message callback.** The 256dpi/lwmqtt client
+must not `publish()` (QoS 1 blocks for a PUBACK) or re-enter `loop()` from within
+`onMessage` — it drops the broker link. The command ACK used to do exactly that
+(symptom: output starts, then the device disconnects — only on *backend* commands;
+a locally-triggered pattern was fine). `handleActuatorCommand()` only sets
+`actuatorStateAckPending_` (a config push sets `configAckPending_`), and `loop()`
+calls `flushDeferredAcks()` right after `mqtt_.loop()` to send them. Follow the
+same set-a-flag pattern for anything new that reacts to an inbound message.
+*(Not yet confirmed on Project7-HR-Siren against a real backend command.)*
+
+**Bench-trigger an actuator without the backend.** `Project7-HR-Siren` reads the
+serial port in `loop()` (`a`..`f` start a pattern, `0` stops) and logs every relay
+edge + `ESP.getResetReason()` at boot — copy that when a device needs testing with
+WiFi/MQTT live but no way to send a command.
 
 **`play` — momentary tunes (2026-11-16).** IoT automations can send
 `command: "play"` with an RTTTL tune in `value` (≤2000 chars), e.g. from the
@@ -449,15 +469,19 @@ do this before assuming anything (COM numbers move between sessions):
    Project5's NodeMCU has a programmed serial (`…EA60\0001`, on COM3); Project6's
    ESP32 WROOM-32 (MAC `a4:cf:12:9a:57:b0`) has a location-based ID (`…EA60\6&…`, on
    COM12). Keep explicit `upload_port`/`monitor_port` COM numbers for these two.
+   ⚠️ `…EA60\0001` is the CP2102 **factory-default** serial, not unique: Project7's
+   NodeMCU (MAC `e0:98:06:15:39:67`) shows the identical DeviceID and also lands on
+   COM3. The USB ID cannot tell the two NodeMCUs apart — **only the MAC can**, so run
+   `flash_id` (step 2) before uploading to a NodeMCU on COM3.
 
 2. **Confirm the actual chip — safely — with esptool in ROM download mode.** This
    is the *safe* way to identify a board without running its firmware, so it can't
-   trip firmware-side behavior like the GPIO0/DTR factory reset. `pio` may not be
-   on PATH, but the PlatformIO-bundled esptool + venv Python always work:
+   trip firmware-side behavior like the GPIO0/DTR factory reset. Run the
+   PlatformIO-packaged esptool through `pio pkg exec` (calling `esptool.py` with the
+   penv Python directly fails: `ModuleNotFoundError: No module named 'intelhex'`):
    ```powershell
-   $py = "$env:USERPROFILE\.platformio\penv\Scripts\python.exe"
-   $esptool = "$env:USERPROFILE\.platformio\packages\tool-esptoolpy\esptool.py"
-   & $py $esptool --port COM3 --before default_reset --after hard_reset flash_id
+   $pio = "C:\Users\Justin\AppData\Roaming\Python\Python314\Scripts\pio.exe"
+   & $pio pkg exec -p tool-esptoolpy -- esptool.py --port COM3 flash_id
    ```
    Reports chip type (e.g. `ESP8266EX`, `ESP32-C3`), MAC, crystal, and flash size.
    esptool puts the chip in the ROM bootloader, so the resident firmware never runs

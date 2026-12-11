@@ -99,6 +99,15 @@
       "platform": "espressif8266",
       "framework": "arduino",
       "defaultEnv": "alarm_app"
+    },
+    {
+      "name": "Project7-HR-Siren",
+      "path": "Project7-HR-Siren",
+      "description": "ESP8266 NodeMCU one-relay siren driver: six one-shot pattern actuators (siren_a..siren_f) on one GPIO5 relay that auto-clear, `siren_active` state sensor for onboarding",
+      "board": "nodemcuv2",
+      "platform": "espressif8266",
+      "framework": "arduino",
+      "defaultEnv": "hrsiren_app"
     }
   ]
 }
